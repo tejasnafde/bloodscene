@@ -1,0 +1,44 @@
+/// Bloodscene: lit meshes in a native window or an offscreen image, on Metal and Direct3D 12
+/// through wgpu-native. Run `tools/fetch-wgpu.sh` once before the first build.
+Package {
+    name: "bloodscene"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "math", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "wgpu*",
+            "bloodscene_*",
+            "calloc",
+            "free",
+            "memcpy",
+            "objc_msgSend",
+            "objc_getClass",
+            "sel_registerName",
+            "CreateWindowExW",
+            "DefWindowProcW",
+            "DestroyWindow",
+            "DispatchMessageW",
+            "GetClientRect",
+            "GetModuleHandleW",
+            "IsWindow",
+            "LoadCursorW",
+            "PeekMessageW",
+            "RegisterClassExW",
+            "SetProcessDpiAwarenessContext",
+            "TranslateMessage",
+        ]
+        macos: Link {
+            lib_dirs: ["vendor/lib"]
+            libs: ["wgpu_native"]
+            frameworks: ["AppKit", "QuartzCore", "Metal", "Foundation", "CoreFoundation"]
+        }
+        windows: Link {
+            lib_dirs: ["vendor/lib"]
+            libs: ["wgpu_native", "user32"]
+        }
+    }
+}

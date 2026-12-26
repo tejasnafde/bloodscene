@@ -1,0 +1,226 @@
+/// A plain native window to draw in: AppKit on macOS, Win32 on Windows.
+namespace bloodscene
+
+/// Why a window or a renderer could not be opened, or a frame could not be drawn.
+@derive(Eq, Show)
+pub enum SceneError {
+    /// The system refused the window, or this system has no window support here.
+    NoWindow
+    /// No graphics card, or no driver for it.
+    NoAdapter { message: str }
+    /// The graphics driver refused to start.
+    NoDevice { message: str }
+    /// wgpu refused a call. The text says which one and why.
+    Gpu { message: str }
+    /// `read_pixels` and `png` work only on a renderer made with `Renderer.offscreen`.
+    NotOffscreen
+}
+
+/// An open window. Call `poll` once a frame, and `close` at the end.
+pub struct Window {
+    /// `NSWindow *` on macOS, `HWND` on Windows.
+    handle: u64
+    /// `CAMetalLayer *` on macOS, 0 on Windows.
+    layer: u64 = 0
+}
+
+// macOS. Every method call is `objc_msgSend`, declared once for each signature.
+
+/// `NSRect`
+@repr(C)
+@derive(Copy)
+struct Area { x: f64 = 0.0, y: f64 = 0.0, w: f64 = 0.0, h: f64 = 0.0 }
+
+/// The Objective-C runtime.
+pub shareable extern service Cocoa {
+    @target(os: "macos") priv fn class(name: std.ffi.CStr) -> u64 = "objc_getClass";
+    @target(os: "macos") priv fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName";
+    @target(os: "macos") priv fn send(it: u64, sel: u64) -> u64 = "objc_msgSend";
+    @target(os: "macos") priv fn send_id(it: u64, sel: u64, a: u64) -> u64 = "objc_msgSend";
+    @target(os: "macos") priv fn send_text(it: u64, sel: u64, a: std.ffi.CStr) -> u64 = "objc_msgSend";
+    @target(os: "macos") priv fn send_int(it: u64, sel: u64, a: i64) = "objc_msgSend";
+    @target(os: "macos") priv fn send_bool(it: u64, sel: u64, a: bool) = "objc_msgSend";
+    @target(os: "macos") priv fn send_f64(it: u64, sel: u64, a: f64) = "objc_msgSend";
+    @target(os: "macos") priv fn is_true(it: u64, sel: u64) -> bool = "objc_msgSend";
+    @target(os: "macos") priv fn number(it: u64, sel: u64) -> f64 = "objc_msgSend";
+    @target(os: "macos") priv fn area(it: u64, sel: u64) -> Area = "objc_msgSend";
+    @target(os: "macos") priv fn init_window(it: u64, sel: u64, move content: Area, style: u64, backing: u64, wait: bool) -> u64 = "objc_msgSend";
+    @target(os: "macos") priv fn next_event(it: u64, sel: u64, mask: u64, until: u64, mode: u64, dequeue: bool) -> u64 = "objc_msgSend";
+}
+
+/// Calls a method that takes nothing.
+priv fn ask(it: u64, method: std.ffi.CStr) -> u64 needs { Cocoa } { Cocoa.send(it, Cocoa.selector(method)) }
+
+priv fn ns_text(text: std.ffi.CStr) -> u64 needs { Cocoa } {
+    Cocoa.send_text(Cocoa.class(c"NSString"), Cocoa.selector(c"stringWithUTF8String:"), text)
+}
+
+priv fn open_cocoa(title: str, width: u32, height: u32) -> Window needs { Cocoa } fails { SceneError } {
+    let app = ask(Cocoa.class(c"NSApplication"), c"sharedApplication")
+    // NSApplicationActivationPolicyRegular: a Dock icon and a menu bar, without an app bundle.
+    Cocoa.send_int(app, Cocoa.selector(c"setActivationPolicy:"), 0)
+    let _ = ask(app, c"finishLaunching")
+    let content = Area { w: width.to_f64(), h: height.to_f64() }
+    // Titled, closable, can be minimised, can be resized. Buffered.
+    let window = Cocoa.init_window(ask(Cocoa.class(c"NSWindow"), c"alloc"), Cocoa.selector(c"initWithContentRect:styleMask:backing:defer:"), move content, 15, 2, false)
+    if window == 0 { fail .NoWindow }
+    // `close` drops our reference; without this the close button would free the window under us.
+    Cocoa.send_bool(window, Cocoa.selector(c"setReleasedWhenClosed:"), false)
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(title) ?? c"bloodscene"
+        let _ = Cocoa.send_id(window, Cocoa.selector(c"setTitle:"), ns_text(name))
+    }
+    let layer = ask(ask(Cocoa.class(c"CAMetalLayer"), c"alloc"), c"init")
+    let view_ = ask(window, c"contentView")
+    // The order matters: a layer set first makes this a view that draws nothing itself.
+    let _ = Cocoa.send_id(view_, Cocoa.selector(c"setLayer:"), layer)
+    Cocoa.send_bool(view_, Cocoa.selector(c"setWantsLayer:"), true)
+    Cocoa.send_f64(layer, Cocoa.selector(c"setContentsScale:"), Cocoa.number(window, Cocoa.selector(c"backingScaleFactor")))
+    let _ = ask(window, c"center")
+    let _ = Cocoa.send_id(window, Cocoa.selector(c"makeKeyAndOrderFront:"), 0)
+    Cocoa.send_bool(app, Cocoa.selector(c"activateIgnoringOtherApps:"), true)
+    Window { handle: window, layer }
+}
+
+priv fn poll_cocoa(w: Window) -> bool needs { Cocoa } {
+    let pool = ask(ask(Cocoa.class(c"NSAutoreleasePool"), c"alloc"), c"init")
+    let app = ask(Cocoa.class(c"NSApplication"), c"sharedApplication")
+    let mode = ns_text(c"kCFRunLoopDefaultMode")
+    while true {
+        // Any event, and no date to wait for: returns nil at once when the queue is empty.
+        let event = Cocoa.next_event(app, Cocoa.selector(c"nextEventMatchingMask:untilDate:inMode:dequeue:"), 0xFFFF_FFFF_FFFF_FFFF, 0, mode, true)
+        if event == 0 { break }
+        let _ = Cocoa.send_id(app, Cocoa.selector(c"sendEvent:"), event)
+    }
+    // A minimised window is not visible either, but it is still open.
+    let open = Cocoa.is_true(w.handle, Cocoa.selector(c"isVisible")) || Cocoa.is_true(w.handle, Cocoa.selector(c"isMiniaturized"))
+    let _ = ask(pool, c"drain")
+    open
+}
+
+priv fn size_cocoa(w: Window) -> (u32, u32) needs { Cocoa } {
+    let bounds = Cocoa.area(ask(w.handle, c"contentView"), Cocoa.selector(c"bounds"))
+    let scale = Cocoa.number(w.handle, Cocoa.selector(c"backingScaleFactor"))
+    ((bounds.w * scale).to_u32(), (bounds.h * scale).to_u32())
+}
+
+priv fn close_cocoa(w: Window) needs { Cocoa } {
+    let _ = ask(w.handle, c"close")
+    let _ = ask(w.layer, c"release")
+    let _ = ask(w.handle, c"release")
+}
+
+// Windows.
+
+/// `RECT`
+@repr(C)
+@derive(Copy)
+struct WinRect { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 }
+
+/// `MSG`, 48 bytes.
+@repr(C)
+@derive(Copy)
+struct WinMessage { hwnd: u64 = 0, message: u32 = 0, wparam: u64 = 0, lparam: i64 = 0, time: u32 = 0, x: i32 = 0, y: i32 = 0, unused: u32 = 0 }
+
+/// `WNDCLASSEXW`, 80 bytes.
+@repr(C)
+struct WinClass {
+    size: u32 = 80
+    style: u32 = 0
+    procedure: u64
+    class_extra: i32 = 0
+    window_extra: i32 = 0
+    instance: u64
+    icon: u64 = 0
+    cursor: u64 = 0
+    background: u64 = 0
+    menu: u64 = 0
+    name: u64
+    small_icon: u64 = 0
+}
+
+/// `user32` and the module handle.
+pub shareable extern service Win32 {
+    @target(os: "windows") priv fn module(name: u64) -> u64 = "GetModuleHandleW";
+    @target(os: "windows") priv fn dpi_awareness(context: i64) -> i32 = "SetProcessDpiAwarenessContext";
+    @target(os: "windows") priv fn load_cursor(instance: u64, id: u64) -> u64 = "LoadCursorW";
+    @target(os: "windows") priv fn register(class: WinClass) -> u16 = "RegisterClassExW";
+    @target(os: "windows") priv fn create(ex_style: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExW";
+    @target(os: "windows") priv fn destroy(hwnd: u64) -> i32 = "DestroyWindow";
+    @target(os: "windows") priv fn exists(hwnd: u64) -> i32 = "IsWindow";
+    @target(os: "windows") priv fn client_rect(hwnd: u64, mut rect: WinRect) -> i32 = "GetClientRect";
+    @target(os: "windows") priv fn peek(mut message: WinMessage, hwnd: u64, first: u32, last: u32, remove: u32) -> i32 = "PeekMessageW";
+    @target(os: "windows") priv fn translate(message: WinMessage) -> i32 = "TranslateMessage";
+    @target(os: "windows") priv fn dispatch(message: WinMessage) -> i64 = "DispatchMessageW";
+    @target(os: "windows") @c_symbol("DefWindowProcW") priv fn default_procedure() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+}
+
+priv fn wide(s: str) -> Vec<u16> {
+    let out = std.utf16.utf8_to_utf16(s)
+    out.push(0)
+    out
+}
+
+priv fn open_win32(title: str, width: u32, height: u32) -> Window needs { Win32, Memory } fails { SceneError } {
+    // Per monitor, version 2, so Windows gives us real pixels.
+    let _ = Win32.dpi_awareness(-4)
+    let instance = Win32.module(0)
+    let class = wide("bloodscene")
+    // Windows keeps this address, so the copy lives until the process ends.
+    let kept = Memory.calloc(class.len(), 2)
+    if kept == 0 { fail .NoWindow }
+    let _ = Memory.put_wide(kept, class, class.len() * 2)
+    // The default procedure destroys the window when it is closed, and `poll` sees that. A second
+    // window finds the class already there, so the result does not matter.
+    let _ = Win32.register(WinClass { procedure: Win32.default_procedure().raw(), instance, cursor: Win32.load_cursor(0, 32512), name: kept })
+    // WS_OVERLAPPEDWINDOW | WS_VISIBLE, where Windows likes.
+    // ponytail: `width` and `height` include the frame here; AdjustWindowRectExForDpi if that matters.
+    let hwnd = Win32.create(0, class, wide(title), 0x10CF_0000, -2147483648, -2147483648, width.to_i32(), height.to_i32(), 0, 0, instance, 0)
+    if hwnd == 0 { fail .NoWindow }
+    Window { handle: hwnd }
+}
+
+priv fn poll_win32(w: Window) -> bool needs { Win32 } {
+    let message = WinMessage {}
+    while Win32.peek(mut message, 0, 0, 0, 1) != 0 {
+        let _ = Win32.translate(message)
+        let _ = Win32.dispatch(message)
+    }
+    Win32.exists(w.handle) != 0
+}
+
+priv fn size_win32(w: Window) -> (u32, u32) needs { Win32 } {
+    let rect = WinRect {}
+    if Win32.client_rect(w.handle, mut rect) == 0 { return (0, 0) }
+    (std.num.max(rect.right, 0).to_u32(), std.num.max(rect.bottom, 0).to_u32())
+}
+
+/// Opens a window on the main thread. The size is in points on macOS and pixels on Windows.
+pub fn Window.open(title: str, width: u32, height: u32) -> Window needs { Native } fails { SceneError } {
+    if std.os.target() is .Windows { return open_win32(title, width, height)? }
+    if std.os.target() is .MacOs { return open_cocoa(title, width, height)? }
+    fail .NoWindow
+}
+
+/// Handles the events that are waiting. False once the user has closed the window.
+pub fn Window.poll(w: Window) -> bool needs { Native } {
+    if std.os.target() is .Windows { return poll_win32(w) }
+    if std.os.target() is .MacOs { return poll_cocoa(w) }
+    false
+}
+
+/// Width and height of the drawing area in real pixels. (0, 0) while minimised on Windows.
+pub fn Window.size(w: Window) -> (u32, u32) needs { Native } {
+    if std.os.target() is .Windows { return size_win32(w) }
+    if std.os.target() is .MacOs { return size_cocoa(w) }
+    (0, 0)
+}
+
+/// The window's own handle, `NSWindow *` or `HWND`, for input or anything else not covered here.
+pub fn Window.native_handle(w: Window) -> u64 { w.handle }
+
+/// Closes the window. Close its renderer first.
+pub fn Window.close(move w: Window) needs { Native } {
+    if std.os.target() is .Windows { let _ = Win32.destroy(w.handle) }
+    if std.os.target() is .MacOs { close_cocoa(w) }
+}

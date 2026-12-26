@@ -1,0 +1,21 @@
+namespace spin
+
+pub fn main() fails { bloodscene.SceneError } {
+    provide { bloodscene.Native } {
+        let window = bloodscene.Window.open("Spin", 960, 540)?
+        defer window.close()
+        let r = bloodscene.Renderer.on_window(window, true)?
+        defer r.close()
+        let mesh = bloodscene.Mesh.new()
+        mesh.cuboid(math.Vec3.ZERO, math.Vec3.splat(2.0), .{ color: math.Vec3.new(0.1, 0.4, 0.8) })
+        let box = r.upload(mesh)
+        r.set_camera(.{ eye: math.Vec3.new(0.0, 2.0, 6.0) })
+        while window.poll() {
+            let (width, height) = window.size()
+            r.resize(width, height)
+            let seconds = (std.perf.now_ns() / 1000000).to_f32() / 1000.0
+            r.draw(box, math.Mat4.from_rotation_y(seconds), .{})
+            r.finish()?
+        }
+    }
+}

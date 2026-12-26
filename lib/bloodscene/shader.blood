@@ -1,0 +1,67 @@
+/// The shaders, in WGSL. wgpu turns them into Metal or HLSL when the renderer opens.
+namespace bloodscene
+
+/// Draws the meshes into a linear HDR image: one directional light, an ambient term that is
+/// brighter from above, a small highlight, and glow that ignores the light.
+const SCENE_WGSL: str = r#"
+struct Globals {
+    view_proj: mat4x4f,
+    eye: vec4f,
+    to_light: vec4f,
+    light: vec4f,
+    ambient: vec4f,
+}
+@group(0) @binding(0) var<uniform> globals: Globals;
+
+struct Input {
+    @location(0) position: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) color: vec4f,
+    @location(3) m0: vec4f,
+    @location(4) m1: vec4f,
+    @location(5) m2: vec4f,
+    @location(6) m3: vec4f,
+    @location(7) tint: vec4f,
+}
+struct Varying {
+    @builtin(position) clip: vec4f,
+    @location(0) world: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) color: vec4f,
+}
+
+@vertex fn vertex(in: Input) -> Varying {
+    let world = mat4x4f(in.m0, in.m1, in.m2, in.m3) * vec4f(in.position, 1.0);
+    // The cofactor matrix keeps normals upright when the scale differs by axis.
+    let normal = cross(in.m1.xyz, in.m2.xyz) * in.normal.x
+        + cross(in.m2.xyz, in.m0.xyz) * in.normal.y
+        + cross(in.m0.xyz, in.m1.xyz) * in.normal.z;
+    return Varying(globals.view_proj * world, world.xyz, normal, vec4f(in.color.rgb * in.tint.rgb, in.color.a + in.tint.a));
+}
+
+@fragment fn fragment(in: Varying) -> @location(0) vec4f {
+    let n = normalize(in.normal);
+    let l = globals.to_light.xyz;
+    let v = normalize(globals.eye.xyz - in.world);
+    let facing = max(dot(n, l), 0.0);
+    let highlight = pow(max(dot(n, normalize(l + v)), 0.0), 48.0) * 0.35 * step(0.0001, facing);
+    let ambient = globals.ambient.rgb * (0.75 + 0.25 * n.y);
+    let lit = in.color.rgb * (ambient + globals.light.rgb * facing) + globals.light.rgb * highlight;
+    return vec4f(lit + in.color.rgb * in.color.a, 1.0);
+}
+"#
+
+/// Squeezes the HDR image into the range a screen can show, over one big triangle.
+/// The curve is Krzysztof Narkowicz's fit of the ACES film curve.
+const TONEMAP_WGSL: str = r#"
+@group(0) @binding(0) var hdr: texture_2d<f32>;
+
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(f32(i32(i & 1u) * 4 - 1), f32(i32(i >> 1u) * 4 - 1), 0.0, 1.0);
+}
+
+@fragment fn fragment(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let c = textureLoad(hdr, vec2i(at.xy), 0).rgb;
+    return vec4f(clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), vec3f(0.0), vec3f(1.0)), 1.0);
+}
+"#

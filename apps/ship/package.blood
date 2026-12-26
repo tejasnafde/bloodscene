@@ -1,0 +1,9 @@
+/// The demo: a small fighter, spinning in a window or saved as a picture.
+Package {
+    name: "ship"
+    entry: "ship.main"
+    deps: [
+        Dep { name: "bloodscene", allow_ffi: true }
+        Dep { name: "math", source: .Blood }
+    ]
+}

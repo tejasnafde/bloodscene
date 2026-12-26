@@ -1,0 +1,129 @@
+/// Meshes as plain data, and a few solids to build them from. Nothing here touches the GPU.
+namespace bloodscene
+
+/// One corner of a triangle, 40 bytes.
+@repr(C)
+@derive(Copy)
+pub struct Vertex {
+    pub position: math.Vec3
+    /// Points out of the surface. Any length above zero.
+    pub normal: math.Vec3
+    /// Linear RGB, multiplied by the colour given to `Renderer.draw`.
+    pub color: math.Vec3 = math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// How brightly this corner shines by itself, as a multiple of its colour.
+    pub glow: f32 = 0.0
+}
+
+/// Triangles with counter-clockwise fronts. Back faces are not drawn.
+pub struct Mesh {
+    pub vertices: Vec<Vertex> = []
+    pub indices: Vec<u32> = []
+}
+
+/// The colour that the shapes added to a mesh get.
+@derive(Copy)
+pub struct Paint {
+    pub color: math.Vec3 = math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub glow: f32 = 0.0
+}
+
+/// An empty mesh.
+pub fn Mesh.new() -> Mesh { Mesh {} }
+
+/// Adds a flat triangle. Seen from outside, the corners go counter-clockwise.
+pub fn Mesh.triangle(mut m: Mesh, a: math.Vec3, b: math.Vec3, c: math.Vec3, paint: Paint) {
+    let normal = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+    // A triangle with no area has no normal and no pixels.
+    if normal == math.Vec3.ZERO { return }
+    let first = m.vertices.len().to_u32()
+    for position in [a, b, c] {
+        m.vertices.push(Vertex { position, normal, color: paint.color, glow: paint.glow })
+    }
+    for i in 0..3u32 { m.indices.push(first + i) }
+}
+
+/// Adds a flat four-sided face, counter-clockwise from outside.
+pub fn Mesh.quad(mut m: Mesh, a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, paint: Paint) {
+    m.triangle(a, b, c, paint)
+    m.triangle(a, c, d, paint)
+}
+
+/// Adds the solid between two four-sided outlines, such as a wing or a fin, with both ends closed.
+/// Seen from the `front` end, each outline goes counter-clockwise.
+pub fn Mesh.loft(mut m: Mesh, front: [math.Vec3; 4], back: [math.Vec3; 4], paint: Paint) {
+    m.quad(front[0], front[1], front[2], front[3], paint)
+    m.quad(back[3], back[2], back[1], back[0], paint)
+    for i in 0..4u64 {
+        let j = (i + 1) % 4
+        m.quad(front[i], back[i], back[j], front[j], paint)
+    }
+}
+
+/// Adds a box.
+pub fn Mesh.cuboid(mut m: Mesh, center: math.Vec3, size: math.Vec3, paint: Paint) {
+    let h = size.scale(0.5)
+    m.loft(rectangle(center.x, center.y, center.z + h.z, h.x, h.y), rectangle(center.x, center.y, center.z - h.z, h.x, h.y), paint)
+}
+
+/// The outline of a rectangle that faces +Z, for `loft`. `half_w` and `half_h` are half its size.
+pub fn rectangle(x: f32, y: f32, z: f32, half_w: f32, half_h: f32) -> [math.Vec3; 4] {
+    [
+        math.Vec3.new(x - half_w, y - half_h, z),
+        math.Vec3.new(x + half_w, y - half_h, z),
+        math.Vec3.new(x + half_w, y + half_h, z),
+        math.Vec3.new(x - half_w, y + half_h, z),
+    ]
+}
+
+/// One ring of a `tube`: its place along Z, its radius across and up, and its height.
+@derive(Copy)
+pub struct Ring { pub z: f32, pub rx: f32, pub ry: f32, pub y: f32 = 0.0 }
+
+/// Adds a smooth body along Z through `rings`, given from +Z to -Z, such as a hull or an engine.
+/// A radius of 0 closes an end in a point; otherwise a flat cap closes it.
+pub fn Mesh.tube(mut m: Mesh, x: f32, rings: [Ring], sides: u32, paint: Paint) requires sides >= 3 && rings.len() >= 2 {
+    let first = m.vertices.len().to_u32()
+    let last = rings.len() - 1
+    for i in 0..rings.len() {
+        let ring = rings[i]
+        // How fast the body widens here tilts its normals forward or back.
+        let ahead = rings[if i > 0 { i - 1 } else { 0 }]
+        let behind = rings[if i < last { i + 1 } else { last }]
+        let length = std.num.max(ahead.z - behind.z, 0.0001f32)
+        let tilt = ((behind.rx + behind.ry) - (ahead.rx + ahead.ry)) * 0.5 / length
+        for s in 0..sides {
+            let angle = s.to_f32() / sides.to_f32() * std.f32.PI * 2.0
+            let (c, n) = (angle.cos(), angle.sin())
+            let normal = math.Vec3.new(c * std.num.max(ring.ry, 0.0001f32), n * std.num.max(ring.rx, 0.0001f32), 0.0).normalize_or_zero()
+            m.vertices.push(Vertex {
+                position: math.Vec3.new(x + c * ring.rx, ring.y + n * ring.ry, ring.z)
+                normal: math.Vec3.new(normal.x, normal.y, tilt)
+                color: paint.color
+                glow: paint.glow
+            })
+        }
+    }
+    for i in 0..last.to_u32() {
+        for s in 0..sides {
+            let (a, b) = (first + i * sides + s, first + i * sides + (s + 1) % sides)
+            for index in [a, a + sides, b, b, a + sides, b + sides] { m.indices.push(index) }
+        }
+    }
+    m.cap(x, rings[0], sides, paint, false)
+    m.cap(x, rings[last], sides, paint, true)
+}
+
+/// Adds a flat disc over `ring`, facing +Z, or -Z with `away`.
+pub fn Mesh.cap(mut m: Mesh, x: f32, ring: Ring, sides: u32, paint: Paint, away: bool) requires sides >= 3 {
+    let center = math.Vec3.new(x, ring.y, ring.z)
+    for s in 0..sides {
+        let a = rim(x, ring, s, sides)
+        let b = rim(x, ring, s + 1, sides)
+        if away { m.triangle(center, b, a, paint) } else { m.triangle(center, a, b, paint) }
+    }
+}
+
+priv fn rim(x: f32, ring: Ring, side: u32, sides: u32) -> math.Vec3 {
+    let angle = side.to_f32() / sides.to_f32() * std.f32.PI * 2.0
+    math.Vec3.new(x + angle.cos() * ring.rx, ring.y + angle.sin() * ring.ry, ring.z)
+}

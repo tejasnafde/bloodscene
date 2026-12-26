@@ -1,0 +1,522 @@
+/// The renderer: meshes go in once, and each frame is a list of draws and one `finish`.
+///
+/// A frame has two passes. The first draws every mesh with a depth buffer and four samples a pixel
+/// into a linear HDR image. The second tone maps that image onto the window or the offscreen texture.
+namespace bloodscene
+
+/// Everything the library calls outside Blood. A program provides it once, in `main`.
+pub bundle Native = { Memory, Wgpu, Callbacks, Cocoa, Win32 }
+
+const SAMPLES: u32 = 4
+const VERTEX_BYTES: u64 = 40
+const INSTANCE_BYTES: u64 = 80
+const GLOBALS_BYTES: u64 = 128
+
+/// A mesh that lives on the GPU. Good for the renderer that made it.
+@derive(Copy, Eq)
+pub struct MeshId { index: u64 }
+
+/// Where the picture is taken from.
+@derive(Copy)
+pub struct Camera {
+    pub eye: math.Vec3
+    pub target: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub up: math.Vec3 = math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    /// Vertical field of view in radians.
+    pub fov_y: f32 = 0.9
+    pub near: f32 = 0.1
+    pub far: f32 = 2000.0
+}
+
+/// One far-away light plus the light that comes from everywhere. Colours are linear and may pass 1.
+@derive(Copy)
+pub struct Light {
+    /// The way the light travels.
+    pub direction: math.Vec3 = math.Vec3 { x: -0.5, y: -1.0, z: -0.6 }
+    pub color: math.Vec3 = math.Vec3 { x: 1.3, y: 1.2, z: 1.1 }
+    pub ambient: math.Vec3 = math.Vec3 { x: 0.10, y: 0.12, z: 0.17 }
+}
+
+/// What to draw a mesh with. `Look {}` is plain white.
+@derive(Copy)
+pub struct Look {
+    /// Linear RGB, multiplied by the mesh's own colours.
+    pub color: math.Vec3 = math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// Light that the mesh gives off by itself, as a multiple of its colour.
+    pub glow: f32 = 0.0
+}
+
+/// One draw, 80 bytes, as the vertex shader reads it.
+@repr(C)
+struct Instance { model: math.Mat4, tint: math.Vec4 }
+
+/// The uniform block of `SCENE_WGSL`, 128 bytes.
+@repr(C)
+struct Globals { view_proj: math.Mat4, eye: math.Vec4, to_light: math.Vec4, light: math.Vec4, ambient: math.Vec4 }
+
+struct GpuMesh { vertices: u64, indices: u64, index_count: u32, queued: Vec<Instance> = [] }
+
+/// Draws meshes into a window or an image. Made by `Renderer.on_window` or `Renderer.offscreen`.
+pub struct Renderer {
+    instance: u64 = 0
+    adapter: u64 = 0
+    device: u64 = 0
+    queue: u64 = 0
+    /// 0 when offscreen.
+    surface: u64 = 0
+    vsync: bool = true
+    format: u32
+    scratch: Scratch
+    /// Where the callbacks write: one slot for answers, one for errors.
+    answers: u64
+    errors: u64
+    scene_pipeline: u64 = 0
+    tone_pipeline: u64 = 0
+    globals: u64 = 0
+    globals_group: u64 = 0
+    instances: u64 = 0
+    instance_room: u64 = 0
+    // Remade when the size changes.
+    width: u32 = 0
+    height: u32 = 0
+    color: u64 = 0
+    color_view: u64 = 0
+    hdr: u64 = 0
+    hdr_view: u64 = 0
+    depth: u64 = 0
+    depth_view: u64 = 0
+    hdr_group: u64 = 0
+    /// The finished offscreen image.
+    output: u64 = 0
+    meshes: Vec<GpuMesh> = []
+    camera: Camera = Camera { eye: math.Vec3 { x: 0.0, y: 2.0, z: 8.0 } }
+    light: Light = Light {}
+    background: math.Vec3 = math.Vec3 { x: 0.004, y: 0.005, z: 0.012 }
+}
+
+/// A renderer that draws into `window`. Without `vsync`, frames go out as fast as they are made.
+pub fn Renderer.on_window(window: Window, vsync: bool) -> Renderer needs { Native } fails { SceneError } {
+    let (width, height) = window.size()
+    open_renderer(window.handle, window.layer, vsync, width, height)?
+}
+
+/// A renderer that draws into an image in memory. Needs no window and no display.
+pub fn Renderer.offscreen(width: u32, height: u32) -> Renderer needs { Native } fails { SceneError } {
+    open_renderer(0, 0, false, width, height)?
+}
+
+/// `handle` is 0 for an offscreen renderer.
+priv fn open_renderer(handle: u64, layer: u64, vsync: bool, width: u32, height: u32) -> Renderer needs { Native } fails { SceneError } {
+    let slot = ANSWER_BYTES + MESSAGE_BYTES
+    let base = Memory.calloc(1, SCRATCH_BYTES + slot * 2)
+    if base == 0 { fail .NoDevice { message: "out of memory" } }
+    let r = Renderer {
+        vsync
+        format: if handle != 0 { FORMAT_BGRA8_SRGB } else { FORMAT_RGBA8_SRGB }
+        scratch: Scratch { base }
+        answers: base + SCRATCH_BYTES
+        errors: base + SCRATCH_BYTES + slot
+    }
+    try { r.start(handle, layer, width, height)? } catch { e => {
+        release(move r)
+        fail e
+    } }
+    r
+}
+
+priv fn Renderer.start(mut r: Renderer, handle: u64, layer: u64, width: u32, height: u32) needs { Native } fails { SceneError } {
+    r.instance = Wgpu.create_instance(0)
+    if r.instance == 0 { fail .NoAdapter { message: "wgpu did not start" } }
+    if handle != 0 { r.surface = r.make_surface(handle, layer) }
+
+    // wgpu-native answers before the call returns, so there is nothing to wait for.
+    let handle_callback = Callback { function: Callbacks.on_handle().raw(), user1: r.answers }
+    let _ = Wgpu.request_adapter(r.instance, AdapterOptions { surface: r.surface }, move handle_callback)
+    let (adapter, adapter_text) = take_answer(r.answers)
+    if adapter.handle == 0 { fail .NoAdapter { message: adapter_text } }
+    r.adapter = adapter.handle
+
+    // Without an error callback, wgpu-native ends the process on the first mistake.
+    let desc = DeviceDesc { error: ErrorCallback { function: Callbacks.on_error().raw(), user1: r.errors } }
+    let device_callback = Callback { function: Callbacks.on_handle().raw(), user1: r.answers }
+    let _ = Wgpu.request_device(r.adapter, desc, move device_callback)
+    let (device, device_text) = take_answer(r.answers)
+    if device.handle == 0 { fail .NoDevice { message: device_text } }
+    r.device = device.handle
+    r.queue = Wgpu.get_queue(r.device)
+
+    r.scene_pipeline = r.make_scene_pipeline()
+    r.tone_pipeline = r.make_tone_pipeline()
+    r.globals = Wgpu.create_buffer(r.device, BufferDesc { usage: BUFFER_UNIFORM | BUFFER_COPY_DST, size: GLOBALS_BYTES })
+    // wgpu does nothing useful with the handles a failed call returns, so look before using them.
+    r.check()?
+    r.globals_group = r.bind(r.scene_pipeline, BindEntry { buffer: r.globals, size: GLOBALS_BYTES })
+    r.resize(width, height)
+    r.check()?
+}
+
+/// Fails with the first mistake wgpu has reported since the last look.
+priv fn Renderer.check(r: Renderer) needs { Memory } fails { SceneError } {
+    let (found, message) = take_answer(r.errors)
+    if found.status != 0 { fail .Gpu { message } }
+}
+
+priv fn Renderer.make_surface(mut r: Renderer, handle: u64, layer: u64) -> u64 needs { Native } {
+    r.scratch.used = 0
+    let at = r.scratch.take(32)
+    if layer != 0 {
+        let _ = Memory.put_metal(at, MetalLayerSource { chain: Chain { kind: 4 }, layer: layer }, 24)
+    } else if std.os.target() is .Windows {
+        let _ = Memory.put_hwnd(at, HwndSource { chain: Chain { kind: 5 }, instance: Win32.module(0), hwnd: handle }, 32)
+    }
+    Wgpu.create_surface(r.instance, Labelled { next: at })
+}
+
+/// `text` in the scratch memory, for a descriptor.
+priv fn Renderer.text(mut r: Renderer, text: str) -> Text needs { Memory } {
+    let bytes: [u8] = text
+    let data = r.scratch.take(bytes.len())
+    let _ = Memory.put_bytes(data, bytes, bytes.len())
+    Text { data, length: bytes.len() }
+}
+
+priv fn Renderer.make_shader(mut r: Renderer, code: str) -> u64 needs { Memory, Wgpu } {
+    let bytes: [u8] = code
+    let data = Memory.calloc(1, bytes.len())
+    let _ = Memory.put_bytes(data, bytes, bytes.len())
+    let at = r.scratch.take(40)
+    let _ = Memory.put_wgsl(at, WgslSource { chain: Chain { kind: 2 }, code: Text { data, length: bytes.len() } }, 32)
+    let shader = Wgpu.create_shader(r.device, Labelled { next: at })
+    Memory.free(data)
+    shader
+}
+
+/// The fragment half of a pipeline that writes `format`.
+priv fn Renderer.fragment(mut r: Renderer, module: u64, format: u32) -> u64 needs { Memory } {
+    let targets = r.scratch.take(32)
+    let _ = Memory.put_target(targets, Target { format }, 32)
+    let entry = r.text("fragment")
+    let at = r.scratch.take(64)
+    let _ = Memory.put_fragment(at, FragmentStage { module, entry, targets }, 64)
+    at
+}
+
+priv fn Renderer.make_scene_pipeline(mut r: Renderer) -> u64 needs { Memory, Wgpu } {
+    r.scratch.used = 0
+    let module = r.make_shader(SCENE_WGSL)
+    // The colour and the glow sit side by side in `Vertex`, so they load as one vec4.
+    let per_vertex = [
+        Attribute { format: VERTEX_FLOAT3, offset: 0, location: 0 },
+        Attribute { format: VERTEX_FLOAT3, offset: 12, location: 1 },
+        Attribute { format: VERTEX_FLOAT4, offset: 24, location: 2 },
+    ]
+    let per_instance = [Attribute { format: VERTEX_FLOAT4, offset: i * 16, location: 3 + i.to_u32() } for i in 0..5u64]
+    let vertex_at = r.scratch.take(96)
+    let _ = Memory.put_attributes(vertex_at, per_vertex, 96)
+    let instance_at = r.scratch.take(160)
+    let _ = Memory.put_attributes(instance_at, per_instance, 160)
+    let layouts = [
+        VertexLayout { step: 1, stride: VERTEX_BYTES, count: 3, attributes: vertex_at },
+        VertexLayout { step: 2, stride: INSTANCE_BYTES, count: 5, attributes: instance_at },
+    ]
+    let buffers = r.scratch.take(80)
+    let _ = Memory.put_layouts(buffers, layouts, 80)
+    let depth = r.scratch.take(80)
+    let _ = Memory.put_depth_state(depth, DepthState {}, std.mem.size_of<DepthState>())
+    let entry = r.text("vertex")
+    let fragment = r.fragment(module, FORMAT_RGBA16_FLOAT)
+    let pipeline = Wgpu.create_pipeline(r.device, PipelineDesc {
+        vertex: VertexStage { module, entry, buffer_count: 2, buffers }
+        primitive: Primitive { cull: 3 }
+        depth
+        multisample: Multisample { count: SAMPLES }
+        fragment
+    })
+    Wgpu.drop_shader(module)
+    pipeline
+}
+
+priv fn Renderer.make_tone_pipeline(mut r: Renderer) -> u64 needs { Memory, Wgpu } {
+    r.scratch.used = 0
+    let module = r.make_shader(TONEMAP_WGSL)
+    let entry = r.text("vertex")
+    let fragment = r.fragment(module, r.format)
+    let pipeline = Wgpu.create_pipeline(r.device, PipelineDesc {
+        vertex: VertexStage { module, entry }
+        primitive: Primitive { cull: 1 }
+        multisample: Multisample { count: 1 }
+        fragment
+    })
+    Wgpu.drop_shader(module)
+    pipeline
+}
+
+/// A bind group with one entry, for group 0 of `pipeline`.
+priv fn Renderer.bind(mut r: Renderer, pipeline: u64, entry: BindEntry) -> u64 needs { Memory, Wgpu } {
+    r.scratch.used = 0
+    let entries = r.scratch.take(56)
+    let _ = Memory.put_entry(entries, entry, 56)
+    let layout = Wgpu.bind_layout(pipeline, 0)
+    let group = Wgpu.create_bind_group(r.device, BindDesc { layout, entries })
+    Wgpu.drop_layout(layout)
+    group
+}
+
+/// Changes the size of the picture. Call it with `window.size()` before each frame: it does nothing
+/// when the size is the same.
+pub fn Renderer.resize(mut r: Renderer, width: u32, height: u32) needs { Native } {
+    if width == r.width && height == r.height { return }
+    r.width = width
+    r.height = height
+    r.drop_targets()
+    if width == 0 || height == 0 { return }
+    let size = Extent { width, height }
+    r.color = Wgpu.create_texture(r.device, TextureDesc { usage: TEXTURE_RENDER, size, format: FORMAT_RGBA16_FLOAT, samples: SAMPLES })
+    r.color_view = Wgpu.create_view(r.color, 0)
+    r.hdr = Wgpu.create_texture(r.device, TextureDesc { usage: TEXTURE_RENDER | TEXTURE_BINDING, size, format: FORMAT_RGBA16_FLOAT })
+    r.hdr_view = Wgpu.create_view(r.hdr, 0)
+    r.depth = Wgpu.create_texture(r.device, TextureDesc { usage: TEXTURE_RENDER, size, format: FORMAT_DEPTH32, samples: SAMPLES })
+    r.depth_view = Wgpu.create_view(r.depth, 0)
+    r.hdr_group = r.bind(r.tone_pipeline, BindEntry { view_: r.hdr_view })
+    if r.surface == 0 {
+        r.output = Wgpu.create_texture(r.device, TextureDesc { usage: TEXTURE_RENDER | TEXTURE_COPY_SRC, size, format: r.format })
+    } else {
+        r.configure()
+    }
+}
+
+priv fn Renderer.configure(r: Renderer) needs { Wgpu } {
+    // ponytail: BGRA8 sRGB is on every Metal and D3D12 surface. Ask wgpuSurfaceGetCapabilities for others.
+    Wgpu.configure(r.surface, SurfaceConfig { device: r.device, format: r.format, width: r.width, height: r.height, present: if r.vsync { 1 } else { 3 } })
+}
+
+/// Copies `mesh` to the GPU. Upload once, draw as often as you like.
+pub fn Renderer.upload(mut r: Renderer, mesh: Mesh) -> MeshId needs { Native } requires mesh.indices.len() > 0 && mesh.vertices.len() > 0 {
+    let vertex_bytes = mesh.vertices.len() * VERTEX_BYTES
+    let index_bytes = mesh.indices.len() * 4
+    let vertices = Wgpu.create_buffer(r.device, BufferDesc { usage: BUFFER_VERTEX | BUFFER_COPY_DST, size: vertex_bytes })
+    let indices = Wgpu.create_buffer(r.device, BufferDesc { usage: BUFFER_INDEX | BUFFER_COPY_DST, size: index_bytes })
+    Wgpu.write_vertices(r.queue, vertices, 0, mesh.vertices, vertex_bytes)
+    Wgpu.write_indices(r.queue, indices, 0, mesh.indices, index_bytes)
+    r.meshes.push(GpuMesh { vertices, indices, index_count: mesh.indices.len().to_u32() })
+    MeshId { index: r.meshes.len() - 1 }
+}
+
+/// Sets where the next frames are seen from.
+pub fn Renderer.set_camera(mut r: Renderer, camera: Camera) { r.camera = camera }
+
+/// Sets the light of the next frames.
+pub fn Renderer.set_light(mut r: Renderer, light: Light) { r.light = light }
+
+/// Sets the linear colour behind everything.
+pub fn Renderer.set_background(mut r: Renderer, color: math.Vec3) { r.background = color }
+
+/// Adds one copy of a mesh to this frame. Copies of the same mesh go to the GPU as one instanced
+/// draw. `model` may stretch and turn the mesh, but not mirror it.
+pub fn Renderer.draw(mut r: Renderer, mesh: MeshId, model: math.Mat4, look: Look) requires mesh.index < r.meshes.len() {
+    r.meshes[mesh.index].queued.push(Instance { model, tint: look.color.extend(look.glow) })
+}
+
+/// Draws everything added since the last frame, and shows it. An occluded or minimised window skips
+/// the frame. Without `vsync` this returns before the GPU is done; see `wait`.
+pub fn Renderer.finish(mut r: Renderer) needs { Native } fails { SceneError } {
+    defer r.forget_draws()
+    if r.width == 0 || r.height == 0 { return }
+    let texture = r.output
+    if r.surface != 0 {
+        let next = SurfaceTexture {}
+        Wgpu.next_texture(r.surface, mut next)
+        // 1 and 2 are good. Anything else has no picture: set the surface up again and skip a frame.
+        if next.status != 1 && next.status != 2 {
+            if next.texture != 0 { Wgpu.drop_texture(next.texture) }
+            r.configure()
+            r.check()?
+            return
+        }
+        texture = next.texture
+    }
+    r.send_frame_data()
+    let target = Wgpu.create_view(texture, 0)
+    let encoder = Wgpu.create_encoder(r.device, 0)
+    r.scene_pass(encoder)
+    r.tone_pass(encoder, target)
+    let commands = Wgpu.finish(encoder, 0)
+    Wgpu.submit(r.queue, 1, [commands])
+    Wgpu.drop_commands(commands)
+    Wgpu.drop_encoder(encoder)
+    Wgpu.drop_view(target)
+    if r.surface != 0 {
+        let _ = Wgpu.present(r.surface)
+        Wgpu.drop_texture(texture)
+    }
+    // Lets wgpu free what finished frames were using.
+    let _ = Wgpu.poll(r.device, 0, 0)
+    r.check()?
+}
+
+priv fn Renderer.forget_draws(mut r: Renderer) {
+    for mesh in mut r.meshes { mesh.queued.clear() }
+}
+
+/// Sends the camera, the light and every queued instance, one mesh after another.
+priv fn Renderer.send_frame_data(mut r: Renderer) needs { Memory, Wgpu } {
+    Wgpu.write_globals(r.queue, r.globals, 0, frame_globals(r.camera, r.light, r.width.to_f32() / r.height.to_f32()), GLOBALS_BYTES)
+    let total: u64 = 0
+    for mesh in r.meshes { total = total + mesh.queued.len() }
+    if total > r.instance_room {
+        if r.instances != 0 { Wgpu.drop_buffer(r.instances) }
+        r.instance_room = std.num.max(total * 2, 64u64)
+        r.instances = Wgpu.create_buffer(r.device, BufferDesc { usage: BUFFER_VERTEX | BUFFER_COPY_DST, size: r.instance_room * INSTANCE_BYTES })
+    }
+    let at: u64 = 0
+    for mesh in r.meshes {
+        let bytes = mesh.queued.len() * INSTANCE_BYTES
+        if bytes > 0 { Wgpu.write_instances(r.queue, r.instances, at, mesh.queued, bytes) }
+        at = at + bytes
+    }
+}
+
+priv fn frame_globals(camera: Camera, light: Light, aspect: f32) -> Globals {
+    let seen = math.Mat4.look_at_rh(camera.eye, camera.target, camera.up)
+    let lens = math.Mat4.perspective_rh_zo(camera.fov_y, aspect, camera.near, camera.far)
+    Globals {
+        view_proj: lens.mul(seen)
+        eye: camera.eye.extend(1.0)
+        to_light: light.direction.neg().normalize_or_zero().extend(0.0)
+        light: light.color.extend(0.0)
+        ambient: light.ambient.extend(0.0)
+    }
+}
+
+priv fn Renderer.scene_pass(mut r: Renderer, encoder: u64) needs { Memory, Wgpu } {
+    r.scratch.used = 0
+    let clear = ClearColor { r: r.background.x.to_f64(), g: r.background.y.to_f64(), b: r.background.z.to_f64() }
+    let colors = r.scratch.take(80)
+    // Only the resolved image is needed later, so the four-sample one is dropped.
+    let _ = Memory.put_color(colors, ColorAttachment { view_: r.color_view, resolve: r.hdr_view, store: 2, clear }, std.mem.size_of<ColorAttachment>())
+    let depth = r.scratch.take(64)
+    let _ = Memory.put_depth(depth, DepthAttachment { view_: r.depth_view }, std.mem.size_of<DepthAttachment>())
+    let pass = Wgpu.begin_pass(encoder, PassDesc { colors, depth })
+    Wgpu.set_pipeline(pass, r.scene_pipeline)
+    Wgpu.set_bind_group(pass, 0, r.globals_group, 0, 0)
+    let at: u64 = 0
+    for mesh in r.meshes {
+        let count = mesh.queued.len()
+        if count == 0 { continue }
+        Wgpu.set_vertices(pass, 0, mesh.vertices, 0, WHOLE)
+        Wgpu.set_vertices(pass, 1, r.instances, at, count * INSTANCE_BYTES)
+        Wgpu.set_indices(pass, mesh.indices, 2, 0, WHOLE)
+        Wgpu.draw_indexed(pass, mesh.index_count, count.to_u32(), 0, 0, 0)
+        at = at + count * INSTANCE_BYTES
+    }
+    Wgpu.end_pass(pass)
+    Wgpu.drop_pass(pass)
+}
+
+priv fn Renderer.tone_pass(mut r: Renderer, encoder: u64, target: u64) needs { Memory, Wgpu } {
+    r.scratch.used = 0
+    let colors = r.scratch.take(80)
+    let _ = Memory.put_color(colors, ColorAttachment { view_: target, clear: ClearColor { r: 0.0, g: 0.0, b: 0.0 } }, std.mem.size_of<ColorAttachment>())
+    let pass = Wgpu.begin_pass(encoder, PassDesc { colors })
+    Wgpu.set_pipeline(pass, r.tone_pipeline)
+    Wgpu.set_bind_group(pass, 0, r.hdr_group, 0, 0)
+    Wgpu.draw(pass, 3, 1, 0, 0)
+    Wgpu.end_pass(pass)
+    Wgpu.drop_pass(pass)
+}
+
+/// Waits until the GPU has finished every frame so far. For measuring.
+pub fn Renderer.wait(r: Renderer) needs { Native } { let _ = Wgpu.poll(r.device, 1, 0) }
+
+/// The graphics card's name and the system API in use, such as "Apple M1 (Metal)".
+pub fn Renderer.adapter_name(r: Renderer) -> str needs { Native } {
+    let info = AdapterInfo {}
+    let _ = Wgpu.adapter_info(r.adapter, mut info)
+    let length = if info.device.length == NO_LEN { 0u64 } else { std.num.min(info.device.length, 200u64) }
+    let bytes: Vec<u8> = std.Vec.filled(length, 0u8)
+    if length > 0 { let _ = Memory.read_bytes(mut bytes, info.device.data, length) }
+    let name: [u8] = bytes
+    let api = match info.backend { 4 => "Direct3D 12", 5 => "Metal", 6 => "Vulkan", 7 | 8 => "OpenGL", _ => "unknown API" }
+    let out = "${name.to_str() ?? "?"} ($api)"
+    Wgpu.free_adapter_info(move info)
+    out
+}
+
+/// The last offscreen frame: sRGB pixels, four bytes each (RGBA), from the top left, row by row.
+pub fn Renderer.read_pixels(r: Renderer) -> Vec<u8> needs { Native } fails { SceneError } {
+    if r.output == 0 { fail .NotOffscreen }
+    // The GPU copies rows whose length is a multiple of 256.
+    let row = r.width.to_u64() * 4
+    let row_bytes = (row + 255) / 256 * 256
+    let total = row_bytes * r.height.to_u64()
+    let buffer = Wgpu.create_buffer(r.device, BufferDesc { usage: BUFFER_MAP_READ | BUFFER_COPY_DST, size: total })
+    defer Wgpu.drop_buffer(buffer)
+    let encoder = Wgpu.create_encoder(r.device, 0)
+    Wgpu.copy_to_buffer(encoder, CopyTexture { texture: r.output }, CopyBuffer { layout: CopyLayout { row_bytes: row_bytes.to_u32(), rows: r.height }, buffer }, Extent { width: r.width, height: r.height })
+    let commands = Wgpu.finish(encoder, 0)
+    Wgpu.submit(r.queue, 1, [commands])
+    Wgpu.drop_commands(commands)
+    Wgpu.drop_encoder(encoder)
+    let _ = Wgpu.map(buffer, 1, 0, total, move Callback { function: Callbacks.on_map().raw(), user1: r.answers })
+    let _ = Wgpu.poll(r.device, 1, 0)
+    let (done, message) = take_answer(r.answers)
+    r.check()?
+    if done.status != 1 { fail .Gpu { message } }
+    let data = Wgpu.mapped(buffer, 0, total)
+    if data == 0 { fail .Gpu { message: "the pixels could not be mapped" } }
+    let padded: Vec<u8> = std.Vec.filled(total, 0u8)
+    let _ = Memory.read_bytes(mut padded, data, total)
+    if row == row_bytes { return padded }
+    let pixels: Vec<u8> = std.Vec.with_capacity(row * r.height.to_u64())
+    for y in 0..r.height.to_u64() { pixels.push_bytes(padded[y * row_bytes..y * row_bytes + row]) }
+    pixels
+}
+
+/// The last offscreen frame as a PNG file.
+pub fn Renderer.png(r: Renderer) -> Vec<u8> needs { Native } fails { SceneError } {
+    let pixels = r.read_pixels()?
+    try { image.png_encode(image.Image { w: r.width, h: r.height, pixels })? } catch {
+        _ => fail .Gpu { message: "the frame could not be encoded as PNG" }
+    }
+}
+
+priv fn Renderer.drop_targets(mut r: Renderer) needs { Wgpu } {
+    if r.hdr_group != 0 { Wgpu.drop_bind_group(r.hdr_group) }
+    for view_ in [r.color_view, r.hdr_view, r.depth_view] { if view_ != 0 { Wgpu.drop_view(view_) } }
+    for texture in [r.color, r.hdr, r.depth, r.output] { if texture != 0 { Wgpu.drop_texture(texture) } }
+    r.hdr_group = 0
+    r.color_view = 0
+    r.hdr_view = 0
+    r.depth_view = 0
+    r.color = 0
+    r.hdr = 0
+    r.depth = 0
+    r.output = 0
+}
+
+/// Frees everything the renderer holds. Its meshes go with it.
+pub fn Renderer.close(move r: Renderer) needs { Native } { release(move r) }
+
+priv fn release(move r: Renderer) needs { Memory, Wgpu } {
+    if r.device != 0 { let _ = Wgpu.poll(r.device, 1, 0) }
+    r.drop_targets()
+    for mesh in r.meshes {
+        Wgpu.drop_buffer(mesh.vertices)
+        Wgpu.drop_buffer(mesh.indices)
+    }
+    if r.globals_group != 0 { Wgpu.drop_bind_group(r.globals_group) }
+    for buffer in [r.globals, r.instances] { if buffer != 0 { Wgpu.drop_buffer(buffer) } }
+    for pipeline in [r.scene_pipeline, r.tone_pipeline] { if pipeline != 0 { Wgpu.drop_pipeline(pipeline) } }
+    if r.queue != 0 { Wgpu.drop_queue(r.queue) }
+    if r.device != 0 { Wgpu.drop_device(r.device) }
+    if r.adapter != 0 { Wgpu.drop_adapter(r.adapter) }
+    if r.surface != 0 { Wgpu.drop_surface(r.surface) }
+    if r.instance != 0 { Wgpu.drop_instance(r.instance) }
+    Memory.free(r.scratch.base)
+}
+
+/// The width of the picture in pixels.
+pub fn Renderer.width(r: Renderer) -> u32 { r.width }
+
+/// The height of the picture in pixels.
+pub fn Renderer.height(r: Renderer) -> u32 { r.height }

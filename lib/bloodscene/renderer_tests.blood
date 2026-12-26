@@ -1,0 +1,94 @@
+/// These draw real frames, so they need a GPU or a software one such as Windows' WARP.
+namespace bloodscene
+
+priv const RED: Look = Look { color: math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }, glow: 1.0 }
+priv const GREEN: Look = Look { color: math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, glow: 1.0 }
+
+priv fn cube() -> Mesh {
+    let m = Mesh.new()
+    m.cuboid(math.Vec3.ZERO, math.Vec3.splat(2.0), .{})
+    m
+}
+
+/// Red, green and blue at `x`, `y`.
+priv fn pixel(rgba: [u8], width: u64, x: u64, y: u64) -> (u8, u8, u8) {
+    let at = (y * width + x) * 4
+    (rgba[at], rgba[at + 1], rgba[at + 2])
+}
+
+// 100 pixels is 400 bytes a row, which the GPU pads to 512: this also covers the unpadding.
+test "the nearer mesh covers the farther one in either order" {
+    provide { Native } {
+        let r = Renderer.offscreen(100, 80)?
+        defer r.close()
+        let box = r.upload(cube())
+        r.set_camera(Camera { eye: math.Vec3.new(0.0, 0.0, 8.0) })
+        let near = math.Mat4.from_translation(math.Vec3.new(0.0, 0.0, 2.0))
+        let far = math.Mat4.from_translation(math.Vec3.new(0.0, 0.0, -2.0))
+        for near_first in [true, false] {
+            if near_first { r.draw(box, near, GREEN) }
+            r.draw(box, far, RED)
+            if !near_first { r.draw(box, near, GREEN) }
+            r.finish()?
+            let rgba = r.read_pixels()?
+            assert rgba.len() == 100 * 80 * 4
+            let (red, green, _) = pixel(rgba, 100, 50, 40)
+            assert green > 150 && red < 60
+            let (corner, _, _) = pixel(rgba, 100, 2, 2)
+            assert corner < 30
+        }
+    }
+}
+
+test "the side that faces the light is brighter" {
+    provide { Native } {
+        let r = Renderer.offscreen(128, 128)?
+        defer r.close()
+        let box = r.upload(cube())
+        r.set_camera(Camera { eye: math.Vec3.new(0.0, 0.0, 8.0) })
+        let brightness: Vec<u8> = []
+        for z in [-1.0f32, 1.0f32] {
+            r.set_light(Light { direction: math.Vec3.new(0.3, 0.0, z) })
+            r.draw(box, math.Mat4.IDENTITY, .{ color: math.Vec3.splat(0.3) })
+            r.finish()?
+            let (red, _, _) = pixel(r.read_pixels()?, 128, 64, 64)
+            brightness.push(red)
+        }
+        assert brightness[0] > brightness[1] + 50
+        // The ambient light still reaches the dark side.
+        assert brightness[1] > 10
+    }
+}
+
+test "a frame survives a resize, and draws do not leak into the next frame" {
+    provide { Native } {
+        let r = Renderer.offscreen(64, 64)?
+        defer r.close()
+        let box = r.upload(cube())
+        r.set_camera(Camera { eye: math.Vec3.new(0.0, 0.0, 6.0) })
+        r.draw(box, math.Mat4.IDENTITY, RED)
+        r.finish()?
+        r.resize(96, 48)
+        r.finish()?
+        let rgba = r.read_pixels()?
+        assert rgba.len() == 96 * 48 * 4
+        let (red, _, _) = pixel(rgba, 96, 48, 24)
+        assert red < 30
+        let png = r.png()?
+        assert png.len() > 8 && png[1] == 0x50 && png[2] == 0x4E && png[3] == 0x47
+    }
+}
+
+test "a wgpu mistake comes back as an error" {
+    provide { Native } {
+        let refused = try {
+            let r = Renderer.offscreen(1000000, 8)?
+            r.close()
+            false
+        } catch {
+            SceneError.Gpu { message } => message.len() > 0,
+            _ => ?,
+        }
+        assert refused
+    }
+}

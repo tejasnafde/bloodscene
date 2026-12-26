@@ -1,0 +1,9 @@
+/// The usage example in the README: a spinning box.
+Package {
+    name: "spin"
+    entry: "spin.main"
+    deps: [
+        Dep { name: "bloodscene", allow_ffi: true }
+        Dep { name: "math", source: .Blood }
+    ]
+}

@@ -1,0 +1,113 @@
+/// `ship` opens a window. `ship --png FILE` saves one frame. `ship --bench N` times N ships offscreen.
+/// `ship --frames N` closes the window after N frames, and `--no-vsync` does not wait for the display.
+namespace ship
+
+const USAGE: str = "usage: ship [--frames N] [--no-vsync] | --png FILE | --bench N"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bloodscene.Native } {
+        try { run(std.os.args())? } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("ship: cannot write $path"); 1 },
+            e => { std.sys.Stdio.eprintln("ship: $e"); 1 },
+        }
+    }
+}
+
+/// Prints a line. A closed pipe is not worth failing for.
+priv fn say(line: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out("$line\n")? } catch { std.sys.IoError { .. } => () } }
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, bloodscene.Native } fails { std.sys.IoError, bloodscene.SceneError } {
+    let frames: u64 = 0
+    let vsync = true
+    let i: u64 = 0
+    while i < args.len() {
+        let value = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        let number = value.parse_u64() ?? 0
+        match args[i] {
+            "--no-vsync" => { vsync = false; i = i + 1 }
+            "--png" if value != "" => { return picture(value)? }
+            "--bench" if number > 0 => { return bench(number)? }
+            "--frames" if number > 0 => { frames = number; i = i + 2 }
+            _ => { std.sys.Stdio.eprintln(USAGE); return 2 }
+        }
+    }
+    show(frames, vsync)?
+}
+
+/// The pose at `seconds`.
+priv fn pose(seconds: f32) -> math.Mat4 {
+    math.Mat4.from_rotation_y(0.6 + seconds * 0.7).mul(math.Mat4.from_rotation_z((seconds * 0.9).sin() * 0.25))
+}
+
+priv const CAMERA: bloodscene.Camera = bloodscene.Camera { eye: math.Vec3 { x: 0.0, y: 3.6, z: 8.4 }, fov_y: 0.7 }
+
+priv fn picture(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, bloodscene.Native } fails { std.sys.IoError, bloodscene.SceneError } {
+    let r = bloodscene.Renderer.offscreen(1280, 720)?
+    defer r.close()
+    let body = r.upload(fighter())
+    r.set_camera(CAMERA)
+    r.draw(body, pose(0.0), .{})
+    r.finish()?
+    std.sys.Fs.write_atomic(path, r.png()?)?
+    say("$path on ${r.adapter_name()}")
+    0
+}
+
+priv fn milliseconds(ns: u64) -> f64 { ns.to_f64() / 1000000.0 }
+
+/// Prints the middle and the slow end of `times`, in nanoseconds.
+priv fn report(label: str, mut times: Vec<u64>) needs { std.sys.Stdio } {
+    if times.len() == 0 { return }
+    times.sort()
+    let (n, middle) = (times.len(), milliseconds(times[times.len() / 2]))
+    say("$label: $n frames, median $middle ms, 99% under ${milliseconds(times[n * 99 / 100])} ms")
+}
+
+priv fn show(frames: u64, vsync: bool) -> u8 needs { std.sys.Stdio, bloodscene.Native } fails { bloodscene.SceneError } {
+    let window = bloodscene.Window.open("bloodscene", 1280, 720)?
+    defer window.close()
+    let r = bloodscene.Renderer.on_window(window, vsync)?
+    defer r.close()
+    let body = r.upload(fighter())
+    r.set_camera(CAMERA)
+    let start = std.perf.now_ns()
+    let last = start
+    let times: Vec<u64> = []
+    while window.poll() && (frames == 0 || times.len() < frames) {
+        let (width, height) = window.size()
+        r.resize(width, height)
+        r.draw(body, pose(milliseconds(last - start).to_f32() / 1000.0), .{})
+        r.finish()?
+        let now = std.perf.now_ns()
+        // An hour at 60 frames a second. Keeps the list from growing for ever.
+        if times.len() < 216000 { times.push(now - last) }
+        last = now
+    }
+    say("${r.adapter_name()}, ${r.width()}x${r.height()}")
+    report("frame", mut times)
+    0
+}
+
+/// Times a grid of `count` ships, each frame waited for, so the number is the whole cost of a frame.
+priv fn bench(count: u64) -> u8 needs { std.sys.Stdio, bloodscene.Native } fails { bloodscene.SceneError } {
+    let r = bloodscene.Renderer.offscreen(1280, 720)?
+    defer r.close()
+    let body = r.upload(fighter())
+    r.set_camera(bloodscene.Camera { eye: math.Vec3.new(0.0, 60.0, 130.0) })
+    let times: Vec<u64> = []
+    for frame in 0..240u64 {
+        let begin = std.perf.now_ns()
+        let turn = pose(frame.to_f32() / 60.0)
+        for i in 0..count {
+            let place = math.Vec3.new((i % 40).to_f32() * 6.0 - 117.0, 0.0, 60.0 - (i / 40).to_f32() * 8.0)
+            r.draw(body, math.Mat4.from_translation(place).mul(turn), .{})
+        }
+        r.finish()?
+        r.wait()
+        // The first frames build caches.
+        if frame >= 20 { times.push(std.perf.now_ns() - begin) }
+    }
+    say("${r.adapter_name()}, 1280x720, $count ships")
+    report("frame", mut times)
+    0
+}

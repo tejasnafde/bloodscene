@@ -1,0 +1,73 @@
+/// The fighter, built from shapes. It points along -Z and is about 6 long.
+namespace ship
+
+priv const HULL: math.Vec3 = math.Vec3 { x: 0.30, y: 0.34, z: 0.40 }
+priv const DARK: math.Vec3 = math.Vec3 { x: 0.05, y: 0.055, z: 0.07 }
+priv const TRIM: math.Vec3 = math.Vec3 { x: 0.80, y: 0.20, z: 0.03 }
+priv const GLASS: math.Vec3 = math.Vec3 { x: 0.03, y: 0.10, z: 0.16 }
+priv const FLAME: math.Vec3 = math.Vec3 { x: 0.25, y: 0.65, z: 1.0 }
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// A slice through a wing. Runs counter-clockwise seen from behind on either side.
+priv fn wing_outline(side: f32, z_root: f32, z_tip: f32, thick: f32) -> [math.Vec3; 4] {
+    let root = [v(side * 0.45, -0.10 - thick, z_root), v(side * 0.45, -0.10 + thick, z_root)]
+    let tip = [v(side * 2.6, 0.12, z_tip), v(side * 2.6, 0.18, z_tip)]
+    if side > 0.0 { [root[0], tip[0], tip[1], root[1]] } else { [tip[0], root[0], root[1], tip[1]] }
+}
+
+/// A forward-swept wing with a winglet that hangs from its tip. `side` is 1 for right, -1 for left.
+priv fn wing(mut m: bloodscene.Mesh, side: f32) {
+    m.loft(wing_outline(side, 2.1, 0.2, 0.10), wing_outline(side, 0.3, -0.7, 0.05), .{ color: HULL })
+    let x = side * 2.62
+    m.loft(
+        [v(x - 0.04, -0.55, 0.7), v(x + 0.04, -0.55, 0.7), v(x + 0.04, 0.32, 0.35), v(x - 0.04, 0.32, 0.35)],
+        [v(x - 0.04, -0.55, 0.1), v(x + 0.04, -0.55, 0.1), v(x + 0.04, 0.32, -0.95), v(x - 0.04, 0.32, -0.95)],
+        .{ color: TRIM },
+    )
+}
+
+/// An engine under the wing root, with a lit nozzle.
+priv fn engine(mut m: bloodscene.Mesh, side: f32) {
+    let x = side * 0.72
+    m.tube(x, [.{ z: 2.5, rx: 0.24, ry: 0.24, y: 0.05 }, .{ z: 2.0, rx: 0.33, ry: 0.33, y: 0.05 }, .{ z: 0.4, rx: 0.33, ry: 0.33, y: 0.05 }, .{ z: 0.0, rx: 0.24, ry: 0.24, y: 0.05 }], 20, .{ color: HULL })
+    m.tube(x, [.{ z: 2.53, rx: 0.19, ry: 0.19, y: 0.05 }, .{ z: 2.4, rx: 0.19, ry: 0.19, y: 0.05 }], 20, .{ color: FLAME, glow: 3.0 })
+    m.tube(x, [.{ z: 0.5, rx: 0.345, ry: 0.345, y: 0.05 }, .{ z: 0.3, rx: 0.335, ry: 0.335, y: 0.05 }], 20, .{ color: TRIM })
+    m.tube(x, [.{ z: 0.1, rx: 0.18, ry: 0.18, y: 0.05 }, .{ z: -0.02, rx: 0.18, ry: 0.18, y: 0.05 }], 20, .{ color: DARK })
+}
+
+priv fn fin_outline(side: f32, z_root: f32, z_tip: f32) -> [math.Vec3; 4] {
+    let (x, lean) = (side * 0.70, side * 1.05)
+    [v(x - 0.04, 0.30, z_root), v(x + 0.04, 0.30, z_root), v(lean + 0.02, 1.15, z_tip), v(lean - 0.02, 1.15, z_tip)]
+}
+
+/// A tail fin that leans outwards.
+priv fn fin(mut m: bloodscene.Mesh, side: f32) {
+    m.loft(fin_outline(side, 2.3, 2.6), fin_outline(side, 1.1, 2.1), .{ color: TRIM })
+}
+
+/// The whole ship as one mesh.
+pub fn fighter() -> bloodscene.Mesh {
+    let m = bloodscene.Mesh.new()
+    m.tube(0.0, [
+        .{ z: 2.2, rx: 0.40, ry: 0.28 },
+        .{ z: 1.4, rx: 0.55, ry: 0.40 },
+        .{ z: 0.0, rx: 0.52, ry: 0.38 },
+        .{ z: -1.6, rx: 0.34, ry: 0.24, y: -0.04 },
+        .{ z: -2.8, rx: 0.14, ry: 0.10, y: -0.10 },
+        .{ z: -3.3, rx: 0.0, ry: 0.0, y: -0.12 },
+    ], 24, .{ color: HULL })
+    m.tube(0.0, [
+        .{ z: 0.9, rx: 0.0, ry: 0.0, y: 0.36 },
+        .{ z: 0.4, rx: 0.24, ry: 0.22, y: 0.34 },
+        .{ z: -0.3, rx: 0.26, ry: 0.27, y: 0.28 },
+        .{ z: -1.0, rx: 0.17, ry: 0.15, y: 0.18 },
+        .{ z: -1.5, rx: 0.0, ry: 0.0, y: 0.12 },
+    ], 20, .{ color: GLASS })
+    for side in [1.0f32, -1.0f32] {
+        wing(mut m, side)
+        engine(mut m, side)
+        fin(mut m, side)
+    }
+    m
+}

@@ -1,0 +1,459 @@
+/// The part of wgpu-native's C API the renderer uses. Handles and pointers are `u64`.
+///
+/// `tools/check-abi.py` compares every struct below marked `C: WGPUName` with the C headers.
+/// A nested pointer in a descriptor needs an address, which safe Blood does not hand out, so
+/// `Scratch` copies the inner structs into C memory first. No `std.Unsafe` is needed, and Blood
+/// would refuse it in a package that another project fetched.
+namespace bloodscene
+
+/// `WGPU_STRLEN`: with a null `data` this is "no text".
+const NO_LEN: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// Passed as a size, "to the end of the buffer".
+const WHOLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+const FORMAT_RGBA8_SRGB: u32 = 0x17
+const FORMAT_BGRA8_SRGB: u32 = 0x1C
+const FORMAT_RGBA16_FLOAT: u32 = 0x28
+const FORMAT_DEPTH32: u32 = 0x30
+
+const BUFFER_MAP_READ: u64 = 0x1
+const BUFFER_COPY_DST: u64 = 0x8
+const BUFFER_INDEX: u64 = 0x10
+const BUFFER_VERTEX: u64 = 0x20
+const BUFFER_UNIFORM: u64 = 0x40
+const TEXTURE_COPY_SRC: u64 = 0x1
+const TEXTURE_BINDING: u64 = 0x4
+const TEXTURE_RENDER: u64 = 0x10
+
+const VERTEX_FLOAT3: u32 = 0x1E
+const VERTEX_FLOAT4: u32 = 0x1F
+
+/// C: WGPUStringView
+@repr(C)
+@derive(Copy)
+struct Text { data: u64 = 0, length: u64 = NO_LEN }
+
+/// C: WGPUChainedStruct
+@repr(C)
+@derive(Copy)
+struct Chain { next: u64 = 0, kind: u32 }
+
+/// C: WGPUShaderSourceWGSL
+@repr(C)
+@derive(Copy)
+struct WgslSource { chain: Chain, code: Text }
+
+/// C: WGPUSurfaceSourceMetalLayer
+@repr(C)
+@derive(Copy)
+struct MetalLayerSource { chain: Chain, layer: u64 }
+
+/// C: WGPUSurfaceSourceWindowsHWND
+@repr(C)
+@derive(Copy)
+struct HwndSource { chain: Chain, instance: u64, hwnd: u64 }
+
+/// C: WGPUShaderModuleDescriptor
+/// Also the shape of the surface and command encoder descriptors.
+@repr(C)
+@derive(Copy)
+struct Labelled { next: u64 = 0, label: Text = Text {} }
+
+/// C: WGPURequestAdapterOptions
+@repr(C)
+@derive(Copy)
+struct AdapterOptions {
+    next: u64 = 0
+    feature_level: u32 = 0
+    power: u32 = 2
+    fallback: u32 = 0
+    backend: u32 = 0
+    surface: u64 = 0
+}
+
+/// C: WGPURequestAdapterCallbackInfo
+/// Also the shape of the device and buffer map callbacks. Mode 3 is "call at any time".
+@repr(C)
+@derive(Copy)
+struct Callback { next: u64 = 0, mode: u32 = 3, function: u64 = 0, user1: u64 = 0, user2: u64 = 0 }
+
+/// C: WGPUUncapturedErrorCallbackInfo
+@repr(C)
+@derive(Copy)
+struct ErrorCallback { next: u64 = 0, function: u64 = 0, user1: u64 = 0, user2: u64 = 0 }
+
+/// C: WGPUDeviceDescriptor
+@repr(C)
+struct DeviceDesc {
+    next: u64 = 0
+    label: Text = Text {}
+    feature_count: u64 = 0
+    features: u64 = 0
+    limits: u64 = 0
+    queue: Labelled = Labelled {}
+    lost: Callback = Callback {}
+    error: ErrorCallback = ErrorCallback {}
+}
+
+/// C: WGPUBufferDescriptor
+@repr(C)
+@derive(Copy)
+struct BufferDesc { next: u64 = 0, label: Text = Text {}, usage: u64, size: u64, mapped: u32 = 0 }
+
+/// C: WGPUExtent3D
+@repr(C)
+@derive(Copy)
+struct Extent { width: u32, height: u32, layers: u32 = 1 }
+
+/// C: WGPUTextureDescriptor
+@repr(C)
+struct TextureDesc {
+    next: u64 = 0
+    label: Text = Text {}
+    usage: u64
+    dimension: u32 = 2
+    size: Extent
+    format: u32
+    mips: u32 = 1
+    samples: u32 = 1
+    view_format_count: u64 = 0
+    view_formats: u64 = 0
+}
+
+/// C: WGPUVertexAttribute
+@repr(C)
+@derive(Copy)
+struct Attribute { next: u64 = 0, format: u32, offset: u64, location: u32 }
+
+/// C: WGPUVertexBufferLayout
+/// Step 1 is per vertex, 2 per instance.
+@repr(C)
+@derive(Copy)
+struct VertexLayout { next: u64 = 0, step: u32, stride: u64, count: u64, attributes: u64 }
+
+/// C: WGPUVertexState
+@repr(C)
+@derive(Copy)
+struct VertexStage {
+    next: u64 = 0
+    module: u64
+    entry: Text
+    constant_count: u64 = 0
+    constants: u64 = 0
+    buffer_count: u64 = 0
+    buffers: u64 = 0
+}
+
+/// C: WGPUPrimitiveState
+/// Triangle list, counter-clockwise front. Cull 1 is none, 3 is back.
+@repr(C)
+@derive(Copy)
+struct Primitive { next: u64 = 0, topology: u32 = 4, strip: u32 = 0, front: u32 = 1, cull: u32, unclipped: u32 = 0 }
+
+/// C: WGPUStencilFaceState
+@repr(C)
+@derive(Copy)
+struct StencilFace { compare: u32 = 0, fail_op: u32 = 0, depth_fail: u32 = 0, pass_op: u32 = 0 }
+
+/// C: WGPUDepthStencilState
+/// Writes depth and keeps the nearer pixel.
+@repr(C)
+struct DepthState {
+    next: u64 = 0
+    format: u32 = FORMAT_DEPTH32
+    write: u32 = 1
+    compare: u32 = 2
+    front: StencilFace = StencilFace {}
+    back: StencilFace = StencilFace {}
+    read_mask: u32 = 0
+    write_mask: u32 = 0
+    bias: i32 = 0
+    bias_slope: f32 = 0.0
+    bias_clamp: f32 = 0.0
+}
+
+/// C: WGPUMultisampleState
+@repr(C)
+@derive(Copy)
+struct Multisample { next: u64 = 0, count: u32, mask: u32 = 0xFFFF_FFFF, alpha_to_coverage: u32 = 0 }
+
+/// C: WGPUColorTargetState
+@repr(C)
+@derive(Copy)
+struct Target { next: u64 = 0, format: u32, blend: u64 = 0, mask: u64 = 0xF }
+
+/// C: WGPUFragmentState
+@repr(C)
+@derive(Copy)
+struct FragmentStage {
+    next: u64 = 0
+    module: u64
+    entry: Text
+    constant_count: u64 = 0
+    constants: u64 = 0
+    target_count: u64 = 1
+    targets: u64
+}
+
+/// C: WGPURenderPipelineDescriptor
+/// Layout 0 asks wgpu to read the bindings out of the shader.
+@repr(C)
+struct PipelineDesc {
+    next: u64 = 0
+    label: Text = Text {}
+    layout: u64 = 0
+    vertex: VertexStage
+    primitive: Primitive
+    depth: u64 = 0
+    multisample: Multisample
+    fragment: u64
+}
+
+/// C: WGPUBindGroupEntry
+@repr(C)
+@derive(Copy)
+struct BindEntry { next: u64 = 0, binding: u32 = 0, buffer: u64 = 0, offset: u64 = 0, size: u64 = 0, sampler: u64 = 0, view_: u64 = 0 }
+
+/// C: WGPUBindGroupDescriptor
+@repr(C)
+@derive(Copy)
+struct BindDesc { next: u64 = 0, label: Text = Text {}, layout: u64, count: u64 = 1, entries: u64 }
+
+/// C: WGPUColor
+@repr(C)
+@derive(Copy)
+struct ClearColor { r: f64, g: f64, b: f64, a: f64 = 1.0 }
+
+/// C: WGPURenderPassColorAttachment
+/// Load 2 is clear. Store 1 keeps the pixels, 2 drops them.
+@repr(C)
+struct ColorAttachment { next: u64 = 0, view_: u64, slice: u32 = 0xFFFF_FFFF, resolve: u64 = 0, load: u32 = 2, store: u32 = 1, clear: ClearColor }
+
+/// C: WGPURenderPassDepthStencilAttachment
+@repr(C)
+@derive(Copy)
+struct DepthAttachment {
+    next: u64 = 0
+    view_: u64
+    load: u32 = 2
+    store: u32 = 2
+    clear: f32 = 1.0
+    read_only: u32 = 0
+    stencil_load: u32 = 0
+    stencil_store: u32 = 0
+    stencil_clear: u32 = 0
+    stencil_read_only: u32 = 0
+}
+
+/// C: WGPURenderPassDescriptor
+@repr(C)
+@derive(Copy)
+struct PassDesc { next: u64 = 0, label: Text = Text {}, color_count: u64 = 1, colors: u64, depth: u64 = 0, occlusion: u64 = 0, timestamps: u64 = 0 }
+
+/// C: WGPUSurfaceConfiguration
+/// Present mode 1 waits for the display, 3 does not.
+@repr(C)
+@derive(Copy)
+struct SurfaceConfig {
+    next: u64 = 0
+    device: u64
+    format: u32
+    usage: u64 = TEXTURE_RENDER
+    width: u32
+    height: u32
+    view_format_count: u64 = 0
+    view_formats: u64 = 0
+    alpha: u32 = 0
+    present: u32
+}
+
+/// C: WGPUSurfaceTexture
+@repr(C)
+@derive(Copy)
+struct SurfaceTexture { next: u64 = 0, texture: u64 = 0, status: u32 = 0 }
+
+/// C: WGPUOrigin3D
+@repr(C)
+@derive(Copy)
+struct Origin { x: u32 = 0, y: u32 = 0, z: u32 = 0 }
+
+/// C: WGPUTexelCopyTextureInfo
+@repr(C)
+@derive(Copy)
+struct CopyTexture { texture: u64, mip: u32 = 0, origin: Origin = Origin {}, aspect: u32 = 1 }
+
+/// C: WGPUTexelCopyBufferLayout
+@repr(C)
+@derive(Copy)
+struct CopyLayout { offset: u64 = 0, row_bytes: u32, rows: u32 }
+
+/// C: WGPUTexelCopyBufferInfo
+@repr(C)
+@derive(Copy)
+struct CopyBuffer { layout: CopyLayout, buffer: u64 }
+
+/// C: WGPUAdapterInfo
+@repr(C)
+struct AdapterInfo {
+    next: u64 = 0
+    vendor: Text = Text {}
+    architecture: Text = Text {}
+    device: Text = Text {}
+    description: Text = Text {}
+    backend: u32 = 0
+    kind: u32 = 0
+    vendor_id: u32 = 0
+    device_id: u32 = 0
+    subgroup_min: u32 = 0
+    subgroup_max: u32 = 0
+}
+
+/// What a callback leaves in C memory for the renderer to read back.
+@repr(C)
+@derive(Copy)
+struct Answer { status: u32 = 0, length: u32 = 0, handle: u64 = 0 }
+
+const ANSWER_BYTES: u64 = 16
+/// Longest error text kept.
+const MESSAGE_BYTES: u64 = 2000
+
+/// C memory. The `put_*` functions are all `memcpy`, one for each type it copies out of Blood.
+pub shareable extern service Memory {
+    priv fn calloc(count: u64, bytes: u64) -> u64 = "calloc";
+    priv fn free(at: u64) = "free";
+    priv fn copy(to: u64, source: u64, bytes: u64) -> u64 = "memcpy";
+    priv fn read_bytes(@ptr mut to: [u8], source: u64, bytes: u64) -> u64 = "memcpy";
+    priv fn read_answer(mut to: Answer, source: u64, bytes: u64) -> u64 = "memcpy";
+    priv fn put_bytes(to: u64, @ptr source: [u8], bytes: u64) -> u64 = "memcpy";
+    priv fn put_wide(to: u64, @ptr source: [u16], bytes: u64) -> u64 = "memcpy";
+    priv fn put_answer(to: u64, source: Answer, bytes: u64) -> u64 = "memcpy";
+    priv fn put_wgsl(to: u64, source: WgslSource, bytes: u64) -> u64 = "memcpy";
+    priv fn put_metal(to: u64, source: MetalLayerSource, bytes: u64) -> u64 = "memcpy";
+    priv fn put_hwnd(to: u64, source: HwndSource, bytes: u64) -> u64 = "memcpy";
+    priv fn put_attributes(to: u64, @ptr source: [Attribute], bytes: u64) -> u64 = "memcpy";
+    priv fn put_layouts(to: u64, @ptr source: [VertexLayout], bytes: u64) -> u64 = "memcpy";
+    priv fn put_depth_state(to: u64, source: DepthState, bytes: u64) -> u64 = "memcpy";
+    priv fn put_target(to: u64, source: Target, bytes: u64) -> u64 = "memcpy";
+    priv fn put_fragment(to: u64, source: FragmentStage, bytes: u64) -> u64 = "memcpy";
+    priv fn put_entry(to: u64, source: BindEntry, bytes: u64) -> u64 = "memcpy";
+    priv fn put_color(to: u64, source: ColorAttachment, bytes: u64) -> u64 = "memcpy";
+    priv fn put_depth(to: u64, source: DepthAttachment, bytes: u64) -> u64 = "memcpy";
+}
+
+/// The wgpu-native functions.
+pub shareable extern service Wgpu {
+    priv fn create_instance(desc: u64) -> u64 = "wgpuCreateInstance";
+    priv fn create_surface(instance: u64, desc: Labelled) -> u64 = "wgpuInstanceCreateSurface";
+    priv fn request_adapter(instance: u64, options: AdapterOptions, move done: Callback) -> u64 = "wgpuInstanceRequestAdapter";
+    priv fn adapter_info(adapter: u64, mut info: AdapterInfo) -> u32 = "wgpuAdapterGetInfo";
+    priv fn free_adapter_info(move info: AdapterInfo) = "wgpuAdapterInfoFreeMembers";
+    priv fn request_device(adapter: u64, desc: DeviceDesc, move done: Callback) -> u64 = "wgpuAdapterRequestDevice";
+    priv fn get_queue(device: u64) -> u64 = "wgpuDeviceGetQueue";
+    priv fn poll(device: u64, wait: u32, submission: u64) -> u32 = "wgpuDevicePoll";
+    priv fn create_shader(device: u64, desc: Labelled) -> u64 = "wgpuDeviceCreateShaderModule";
+    priv fn create_pipeline(device: u64, desc: PipelineDesc) -> u64 = "wgpuDeviceCreateRenderPipeline";
+    priv fn bind_layout(pipeline: u64, group: u32) -> u64 = "wgpuRenderPipelineGetBindGroupLayout";
+    priv fn create_bind_group(device: u64, desc: BindDesc) -> u64 = "wgpuDeviceCreateBindGroup";
+    priv fn create_buffer(device: u64, desc: BufferDesc) -> u64 = "wgpuDeviceCreateBuffer";
+    priv fn create_texture(device: u64, desc: TextureDesc) -> u64 = "wgpuDeviceCreateTexture";
+    priv fn create_view(texture: u64, desc: u64) -> u64 = "wgpuTextureCreateView";
+    priv fn create_encoder(device: u64, desc: u64) -> u64 = "wgpuDeviceCreateCommandEncoder";
+
+    priv fn write_vertices(queue: u64, buffer: u64, offset: u64, @ptr data: [Vertex], bytes: u64) = "wgpuQueueWriteBuffer";
+    priv fn write_indices(queue: u64, buffer: u64, offset: u64, @ptr data: [u32], bytes: u64) = "wgpuQueueWriteBuffer";
+    priv fn write_instances(queue: u64, buffer: u64, offset: u64, @ptr data: [Instance], bytes: u64) = "wgpuQueueWriteBuffer";
+    priv fn write_globals(queue: u64, buffer: u64, offset: u64, data: Globals, bytes: u64) = "wgpuQueueWriteBuffer";
+    priv fn submit(queue: u64, count: u64, @ptr commands: [u64]) = "wgpuQueueSubmit";
+
+    priv fn begin_pass(encoder: u64, desc: PassDesc) -> u64 = "wgpuCommandEncoderBeginRenderPass";
+    priv fn copy_to_buffer(encoder: u64, source: CopyTexture, to: CopyBuffer, size: Extent) = "wgpuCommandEncoderCopyTextureToBuffer";
+    priv fn finish(encoder: u64, desc: u64) -> u64 = "wgpuCommandEncoderFinish";
+    priv fn set_pipeline(pass: u64, pipeline: u64) = "wgpuRenderPassEncoderSetPipeline";
+    priv fn set_bind_group(pass: u64, index: u32, group: u64, offset_count: u64, offsets: u64) = "wgpuRenderPassEncoderSetBindGroup";
+    priv fn set_vertices(pass: u64, slot: u32, buffer: u64, offset: u64, bytes: u64) = "wgpuRenderPassEncoderSetVertexBuffer";
+    priv fn set_indices(pass: u64, buffer: u64, format: u32, offset: u64, bytes: u64) = "wgpuRenderPassEncoderSetIndexBuffer";
+    priv fn draw(pass: u64, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) = "wgpuRenderPassEncoderDraw";
+    priv fn draw_indexed(pass: u64, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) = "wgpuRenderPassEncoderDrawIndexed";
+    priv fn end_pass(pass: u64) = "wgpuRenderPassEncoderEnd";
+
+    priv fn configure(surface: u64, config: SurfaceConfig) = "wgpuSurfaceConfigure";
+    priv fn next_texture(surface: u64, mut texture: SurfaceTexture) = "wgpuSurfaceGetCurrentTexture";
+    priv fn present(surface: u64) -> u32 = "wgpuSurfacePresent";
+
+    priv fn map(buffer: u64, mode: u64, offset: u64, bytes: u64, move done: Callback) -> u64 = "wgpuBufferMapAsync";
+    priv fn mapped(buffer: u64, offset: u64, bytes: u64) -> u64 = "wgpuBufferGetConstMappedRange";
+
+    priv fn drop_instance(it: u64) = "wgpuInstanceRelease";
+    priv fn drop_adapter(it: u64) = "wgpuAdapterRelease";
+    priv fn drop_device(it: u64) = "wgpuDeviceRelease";
+    priv fn drop_queue(it: u64) = "wgpuQueueRelease";
+    priv fn drop_surface(it: u64) = "wgpuSurfaceRelease";
+    priv fn drop_shader(it: u64) = "wgpuShaderModuleRelease";
+    priv fn drop_pipeline(it: u64) = "wgpuRenderPipelineRelease";
+    priv fn drop_layout(it: u64) = "wgpuBindGroupLayoutRelease";
+    priv fn drop_bind_group(it: u64) = "wgpuBindGroupRelease";
+    priv fn drop_buffer(it: u64) = "wgpuBufferRelease";
+    priv fn drop_texture(it: u64) = "wgpuTextureRelease";
+    priv fn drop_view(it: u64) = "wgpuTextureViewRelease";
+    priv fn drop_encoder(it: u64) = "wgpuCommandEncoderRelease";
+    priv fn drop_pass(it: u64) = "wgpuRenderPassEncoderRelease";
+    priv fn drop_commands(it: u64) = "wgpuCommandBufferRelease";
+}
+
+/// The addresses of the callbacks below.
+pub shareable extern service Callbacks {
+    @c_symbol("bloodscene_on_handle") priv fn on_handle() -> std.ffi.CFn<fn(u32, u64, move Text, u64, u64) -> ()>;
+    @c_symbol("bloodscene_on_map") priv fn on_map() -> std.ffi.CFn<fn(u32, move Text, u64, u64) -> ()>;
+    @c_symbol("bloodscene_on_error") priv fn on_error() -> std.ffi.CFn<fn(u64, u32, move Text, u64, u64) -> ()>;
+}
+
+/// Writes an `Answer` and the text after it at `slot`.
+priv fn leave_answer(slot: u64, status: u32, handle: u64, message: Text) needs { Memory } {
+    let length = if message.data == 0 || message.length == NO_LEN { 0u64 } else { std.num.min(message.length, MESSAGE_BYTES) }
+    let _ = Memory.put_answer(slot, Answer { status, length: length.to_u32(), handle }, ANSWER_BYTES)
+    if length > 0 { let _ = Memory.copy(slot + ANSWER_BYTES, message.data, length) }
+}
+
+/// An adapter or a device has arrived.
+@c_fn("bloodscene_on_handle")
+priv fn on_handle(status: u32, handle: u64, move message: Text, slot: u64, _unused: u64) needs { Memory } {
+    leave_answer(slot, status, handle, message)
+}
+
+/// A buffer is ready to read.
+@c_fn("bloodscene_on_map")
+priv fn on_map(status: u32, move message: Text, slot: u64, _unused: u64) needs { Memory } {
+    leave_answer(slot, status, 0, message)
+}
+
+/// wgpu found a mistake or ran out of memory. The first message stays until someone reads it.
+@c_fn("bloodscene_on_error")
+priv fn on_error(_device: u64, kind: u32, move message: Text, slot: u64, _unused: u64) needs { Memory } {
+    let old = Answer {}
+    let _ = Memory.read_answer(mut old, slot, ANSWER_BYTES)
+    if old.status == 0 { leave_answer(slot, std.num.max(kind, 1u32), 0, message) }
+}
+
+/// Reads the answer at `slot` with its text, and clears it.
+priv fn take_answer(slot: u64) -> (Answer, str) needs { Memory } {
+    let answer = Answer {}
+    let _ = Memory.read_answer(mut answer, slot, ANSWER_BYTES)
+    let _ = Memory.put_answer(slot, Answer {}, ANSWER_BYTES)
+    let text: Vec<u8> = std.Vec.filled(answer.length.to_u64(), 0u8)
+    if answer.length > 0 { let _ = Memory.read_bytes(mut text, slot + ANSWER_BYTES, answer.length.to_u64()) }
+    let bytes: [u8] = text
+    (answer, bytes.to_str() ?? "(unreadable text)")
+}
+
+/// C memory for the inner structs of one descriptor. `reset` before each use.
+@derive(Copy)
+struct Scratch { base: u64, used: u64 = 0 }
+
+const SCRATCH_BYTES: u64 = 4096
+
+/// The address of `bytes` fresh bytes, aligned to 16. The descriptors here use under 1 KB.
+fn Scratch.take(mut s: Scratch, bytes: u64) -> u64 requires s.used + bytes + 16 <= SCRATCH_BYTES {
+    let at = s.base + s.used
+    s.used = s.used + (bytes + 15) / 16 * 16
+    at
+}

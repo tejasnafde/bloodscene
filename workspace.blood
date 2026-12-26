@@ -1,0 +1,5 @@
+/// Bloodscene: a small 3D renderer, and the demo that uses it.
+Workspace {
+    toolchain: "0.0.23"
+    members: ["lib/*", "apps/*"]
+}
