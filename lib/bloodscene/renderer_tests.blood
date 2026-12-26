@@ -29,7 +29,7 @@ test "the nearer mesh covers the farther one in either order" {
             if near_first { r.draw(box, near, GREEN) }
             r.draw(box, far, RED)
             if !near_first { r.draw(box, near, GREEN) }
-            r.finish()?
+            assert r.finish()?
             let rgba = r.read_pixels()?
             assert rgba.len() == 100 * 80 * 4
             let (red, green, _) = pixel(rgba, 100, 50, 40)
@@ -50,7 +50,7 @@ test "the side that faces the light is brighter" {
         for z in [-1.0f32, 1.0f32] {
             r.set_light(Light { direction: math.Vec3.new(0.3, 0.0, z) })
             r.draw(box, math.Mat4.IDENTITY, .{ color: math.Vec3.splat(0.3) })
-            r.finish()?
+            assert r.finish()?
             let (red, _, _) = pixel(r.read_pixels()?, 128, 64, 64)
             brightness.push(red)
         }
@@ -67,9 +67,9 @@ test "a frame survives a resize, and draws do not leak into the next frame" {
         let box = r.upload(cube())
         r.set_camera(Camera { eye: math.Vec3.new(0.0, 0.0, 6.0) })
         r.draw(box, math.Mat4.IDENTITY, RED)
-        r.finish()?
+        assert r.finish()?
         r.resize(96, 48)
-        r.finish()?
+        assert r.finish()?
         let rgba = r.read_pixels()?
         assert rgba.len() == 96 * 48 * 4
         let (red, _, _) = pixel(rgba, 96, 48, 24)

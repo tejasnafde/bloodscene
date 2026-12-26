@@ -1,5 +1,5 @@
 /// `ship` opens a window. `ship --png FILE` saves one frame. `ship --bench N` times N ships offscreen.
-/// `ship --frames N` closes the window after N frames, and `--no-vsync` does not wait for the display.
+/// `ship --frames N` closes the window after N frames, shown or skipped, and `--no-vsync` does not wait for the display.
 namespace ship
 
 const USAGE: str = "usage: ship [--frames N] [--no-vsync] | --png FILE | --bench N"
@@ -47,7 +47,7 @@ priv fn picture(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, bloodscene.N
     let body = r.upload(fighter())
     r.set_camera(CAMERA)
     r.draw(body, pose(0.0), .{})
-    r.finish()?
+    let _ = r.finish()?
     std.sys.Fs.write_atomic(path, r.png()?)?
     say("$path on ${r.adapter_name()}")
     0
@@ -57,7 +57,10 @@ priv fn milliseconds(ns: u64) -> f64 { ns.to_f64() / 1000000.0 }
 
 /// Prints the middle and the slow end of `times`, in nanoseconds.
 priv fn report(label: str, mut times: Vec<u64>) needs { std.sys.Stdio } {
-    if times.len() == 0 { return }
+    if times.len() == 0 {
+        say("$label: none shown")
+        return
+    }
     times.sort()
     let (n, middle) = (times.len(), milliseconds(times[times.len() / 2]))
     say("$label: $n frames, median $middle ms, 99% under ${milliseconds(times[n * 99 / 100])} ms")
@@ -73,17 +76,18 @@ priv fn show(frames: u64, vsync: bool) -> u8 needs { std.sys.Stdio, bloodscene.N
     let start = std.perf.now_ns()
     let last = start
     let times: Vec<u64> = []
-    while window.poll() && (frames == 0 || times.len() < frames) {
+    let skipped: u64 = 0
+    while window.poll() && (frames == 0 || times.len() + skipped < frames) {
         let (width, height) = window.size()
         r.resize(width, height)
         r.draw(body, pose(milliseconds(last - start).to_f32() / 1000.0), .{})
-        r.finish()?
+        let shown = r.finish()?
         let now = std.perf.now_ns()
-        // An hour at 60 frames a second. Keeps the list from growing for ever.
-        if times.len() < 216000 { times.push(now - last) }
+        // Up to an hour at 60 frames a second, so the list cannot grow for ever.
+        if !shown { skipped = skipped + 1 } else if times.len() < 216000 { times.push(now - last) }
         last = now
     }
-    say("${r.adapter_name()}, ${r.width()}x${r.height()}")
+    say("${r.adapter_name()}, ${r.width()}x${r.height()}, $skipped skipped while hidden")
     report("frame", mut times)
     0
 }
@@ -102,7 +106,7 @@ priv fn bench(count: u64) -> u8 needs { std.sys.Stdio, bloodscene.Native } fails
             let place = math.Vec3.new((i % 40).to_f32() * 6.0 - 117.0, 0.0, 60.0 - (i / 40).to_f32() * 8.0)
             r.draw(body, math.Mat4.from_translation(place).mul(turn), .{})
         }
-        r.finish()?
+        let _ = r.finish()?
         r.wait()
         // The first frames build caches.
         if frame >= 20 { times.push(std.perf.now_ns() - begin) }

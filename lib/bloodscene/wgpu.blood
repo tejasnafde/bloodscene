@@ -267,6 +267,9 @@ struct SurfaceConfig {
     present: u32
 }
 
+/// `WGPUSurfaceGetCurrentTextureStatus_Occluded`: macOS shows no part of the window.
+const STATUS_OCCLUDED: u32 = 0x0003_0001
+
 /// C: WGPUSurfaceTexture
 @repr(C)
 @derive(Copy)

@@ -16,7 +16,11 @@ trap 'rm -rf "$work"' EXIT
 curl -fsSL -o "$work/wgpu.zip" "https://github.com/gfx-rs/wgpu-native/releases/download/$version/$name.zip"
 got=$( (sha256sum "$work/wgpu.zip" 2>/dev/null || shasum -a 256 "$work/wgpu.zip") | cut -d' ' -f1)
 [ "$got" = "$want" ] || { echo "fetch-wgpu: wrong digest $got" >&2; exit 1; }
-unzip -q "$work/wgpu.zip" -d "$work/files"
+mkdir "$work/files"
+# bsdtar reads zip files and comes with both systems. Git Bash has its own tar, which does not.
+tar=/usr/bin/tar
+[ "$name" = wgpu-macos-aarch64-release ] || tar=/c/Windows/System32/tar.exe
+(cd "$work/files" && "$tar" -xf ../wgpu.zip)
 rm -rf "$vendor"
 mkdir -p "$vendor/lib"
 cp -R "$work/files/include" "$vendor/include"

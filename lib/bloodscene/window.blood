@@ -33,6 +33,7 @@ struct Area { x: f64 = 0.0, y: f64 = 0.0, w: f64 = 0.0, h: f64 = 0.0 }
 
 /// The Objective-C runtime.
 pub shareable extern service Cocoa {
+    @target(os: "macos") priv fn sleep(microseconds: u32) -> i32 = "usleep";
     @target(os: "macos") priv fn class(name: std.ffi.CStr) -> u64 = "objc_getClass";
     @target(os: "macos") priv fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName";
     @target(os: "macos") priv fn send(it: u64, sel: u64) -> u64 = "objc_msgSend";
@@ -141,6 +142,7 @@ struct WinClass {
 
 /// `user32` and the module handle.
 pub shareable extern service Win32 {
+    @target(os: "windows") priv fn sleep(milliseconds: u32) = "Sleep";
     @target(os: "windows") priv fn module(name: u64) -> u64 = "GetModuleHandleW";
     @target(os: "windows") priv fn dpi_awareness(context: i64) -> i32 = "SetProcessDpiAwarenessContext";
     @target(os: "windows") priv fn load_cursor(instance: u64, id: u64) -> u64 = "LoadCursorW";
@@ -193,6 +195,12 @@ priv fn size_win32(w: Window) -> (u32, u32) needs { Win32 } {
     let rect = WinRect {}
     if Win32.client_rect(w.handle, mut rect) == 0 { return (0, 0) }
     (std.num.max(rect.right, 0).to_u32(), std.num.max(rect.bottom, 0).to_u32())
+}
+
+/// Waits about one frame.
+priv fn nap() needs { Cocoa, Win32 } {
+    if std.os.target() is .Windows { Win32.sleep(16) }
+    if std.os.target() is .MacOs { let _ = Cocoa.sleep(16000) }
 }
 
 /// Opens a window on the main thread. The size is in points on macOS and pixels on Windows.

@@ -317,11 +317,17 @@ pub fn Renderer.draw(mut r: Renderer, mesh: MeshId, model: math.Mat4, look: Look
     r.meshes[mesh.index].queued.push(Instance { model, tint: look.color.extend(look.glow) })
 }
 
-/// Draws everything added since the last frame, and shows it. An occluded or minimised window skips
-/// the frame. Without `vsync` this returns before the GPU is done; see `wait`.
-pub fn Renderer.finish(mut r: Renderer) needs { Native } fails { SceneError } {
+/// Draws everything added since the last frame, and shows it. True when there is a new picture.
+///
+/// A hidden or minimised window has nothing to draw into: the frame is skipped, and this waits about
+/// 16 ms instead, so a loop that only calls `finish` does not use a whole core. The GPU may still be
+/// busy when this returns; see `wait`.
+pub fn Renderer.finish(mut r: Renderer) -> bool needs { Native } fails { SceneError } {
     defer r.forget_draws()
-    if r.width == 0 || r.height == 0 { return }
+    if r.width == 0 || r.height == 0 {
+        nap()
+        return false
+    }
     let texture = r.output
     if r.surface != 0 {
         let next = SurfaceTexture {}
@@ -329,9 +335,10 @@ pub fn Renderer.finish(mut r: Renderer) needs { Native } fails { SceneError } {
         // 1 and 2 are good. Anything else has no picture: set the surface up again and skip a frame.
         if next.status != 1 && next.status != 2 {
             if next.texture != 0 { Wgpu.drop_texture(next.texture) }
-            r.configure()
+            if next.status != STATUS_OCCLUDED { r.configure() }
             r.check()?
-            return
+            nap()
+            return false
         }
         texture = next.texture
     }
@@ -352,6 +359,7 @@ pub fn Renderer.finish(mut r: Renderer) needs { Native } fails { SceneError } {
     // Lets wgpu free what finished frames were using.
     let _ = Wgpu.poll(r.device, 0, 0)
     r.check()?
+    true
 }
 
 priv fn Renderer.forget_draws(mut r: Renderer) {

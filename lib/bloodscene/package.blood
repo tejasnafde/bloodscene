@@ -18,6 +18,7 @@ Package {
             "objc_msgSend",
             "objc_getClass",
             "sel_registerName",
+            "usleep",
             "CreateWindowExW",
             "DefWindowProcW",
             "DestroyWindow",
@@ -29,6 +30,7 @@ Package {
             "PeekMessageW",
             "RegisterClassExW",
             "SetProcessDpiAwarenessContext",
+            "Sleep",
             "TranslateMessage",
         ]
         macos: Link {
