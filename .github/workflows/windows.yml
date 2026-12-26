@@ -56,7 +56,10 @@ jobs:
         run: |
           blood pkg fetch; if ($LASTEXITCODE) { exit 1 }
           blood check; if ($LASTEXITCODE) { exit 1 }
-          blood test; if ($LASTEXITCODE) { exit 1 }
+          # The renderer tests draw real frames. The mesh tests run in Blood's VM: as native programs
+          # they do not find wgpu_native.dll, because Blood starts them without our PATH.
+          blood test lib/bloodscene/renderer_tests.blood --engine native; if ($LASTEXITCODE) { exit 1 }
+          blood test lib/bloodscene/mesh_tests.blood --engine vm; if ($LASTEXITCODE) { exit 1 }
 
       - name: Build
         run: |
