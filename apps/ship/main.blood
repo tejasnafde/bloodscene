@@ -96,7 +96,8 @@ priv fn show(frames: u64, vsync: bool) -> u8 needs { std.sys.Stdio, bloodscene.N
 priv fn bench(count: u64) -> u8 needs { std.sys.Stdio, bloodscene.Native } fails { bloodscene.SceneError } {
     let r = bloodscene.Renderer.offscreen(1280, 720)?
     defer r.close()
-    let body = r.upload(fighter())
+    let mesh = fighter()
+    let body = r.upload(mesh)
     r.set_camera(bloodscene.Camera { eye: math.Vec3.new(0.0, 60.0, 130.0) })
     let times: Vec<u64> = []
     for frame in 0..240u64 {
@@ -111,7 +112,7 @@ priv fn bench(count: u64) -> u8 needs { std.sys.Stdio, bloodscene.Native } fails
         // The first frames build caches.
         if frame >= 20 { times.push(std.perf.now_ns() - begin) }
     }
-    say("${r.adapter_name()}, 1280x720, $count ships")
+    say("${r.adapter_name()}, 1280x720, $count ships of ${mesh.indices.len() / 3} triangles")
     report("frame", mut times)
     0
 }

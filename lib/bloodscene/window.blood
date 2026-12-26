@@ -93,8 +93,8 @@ priv fn poll_cocoa(w: Window) -> bool needs { Cocoa } {
         if event == 0 { break }
         let _ = Cocoa.send_id(app, Cocoa.selector(c"sendEvent:"), event)
     }
-    // A minimised window is not visible either, but it is still open.
-    let open = Cocoa.is_true(w.handle, Cocoa.selector(c"isVisible")) || Cocoa.is_true(w.handle, Cocoa.selector(c"isMiniaturized"))
+    // A minimised window and one hidden with Cmd+H are not visible either, but they are still open.
+    let open = Cocoa.is_true(w.handle, Cocoa.selector(c"isVisible")) || Cocoa.is_true(w.handle, Cocoa.selector(c"isMiniaturized")) || Cocoa.is_true(app, Cocoa.selector(c"isHidden"))
     let _ = ask(pool, c"drain")
     open
 }

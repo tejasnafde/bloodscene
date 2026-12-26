@@ -54,6 +54,7 @@ jobs:
 
       - name: Check and test
         run: |
+          blood pkg fetch; if ($LASTEXITCODE) { exit 1 }
           blood check; if ($LASTEXITCODE) { exit 1 }
           blood test; if ($LASTEXITCODE) { exit 1 }
 
