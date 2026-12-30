@@ -58,7 +58,7 @@ Package {
     deps: [
         Dep {
             name: "bloodscene"
-            source: .Git { url: "https://github.com/tejasnafde/bloodscene.git", branch: "main", path: "lib/bloodscene" }
+            source: .Git { url: "https://github.com/tejasnafde/bloodscene.git", tag: "v0.1.0", path: "lib/bloodscene" }
             allow_ffi: true
             allow_callbacks: ["bloodscene_on_handle", "bloodscene_on_map", "bloodscene_on_error"]
         }
