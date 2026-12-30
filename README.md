@@ -1,5 +1,7 @@
 # bloodscene
 
+[![Windows](https://github.com/tejasnafde/bloodscene/actions/workflows/windows.yml/badge.svg?branch=main)](https://github.com/tejasnafde/bloodscene/actions/workflows/windows.yml)
+
 A small real-time 3D renderer for the [Blood](https://github.com/anomalyco/blood) language: lit meshes
 in a native window, or in an image with no window at all.
 
@@ -11,7 +13,7 @@ shadows, transparency, text or input handling.
 
 ## Status
 
-Early, version 0.1. Blood itself is pre-alpha, and this needs exactly Blood 0.0.23.
+Early, version 0.1.0. Blood itself is pre-alpha, and this needs exactly Blood 0.0.23.
 
 | System | State |
 |---|---|
@@ -56,7 +58,7 @@ Package {
     deps: [
         Dep {
             name: "bloodscene"
-            source: .Git { url: "https://github.com/tejasnafde/bloodscene.git", branch: "main", path: "lib/bloodscene" }
+            source: .Git { url: "https://github.com/tejasnafde/bloodscene.git", tag: "v0.1.0", path: "lib/bloodscene" }
             allow_ffi: true
             allow_callbacks: ["bloodscene_on_handle", "bloodscene_on_map", "bloodscene_on_error"]
         }
@@ -147,6 +149,8 @@ out/ship --bench 1000             # time 1000 ships
 `docs/ship.png` came from `ship --png`. On Windows, put `wgpu_native.dll` on `PATH` and run the two test
 files separately, as `.github/workflows/windows.yml` does: Blood starts tests that touch nothing outside
 without your `PATH`, so as native programs they cannot find the DLL.
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says what CI checks and what to run before a pull request.
 
 ## Why wgpu-native
 
